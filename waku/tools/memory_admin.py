@@ -23,11 +23,14 @@ _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 
 
 def make_manage_memory_tool(memory) -> Tool:
-    facts = memory.facts
     episodes = memory.episodes
 
     def manage_memory(action: str, kind: str = "fact", id: int = 0,
                       query: str = "", content: str = "", subject: str = "") -> str:
+        personal = getattr(memory, "personal", None)
+        if personal and kind == "episode":
+            return "No project-scoped episodes are available in this conversation."
+        facts = personal or memory.facts
         action = (action or "").lower()
         if action == "search":
             if kind == "episode":

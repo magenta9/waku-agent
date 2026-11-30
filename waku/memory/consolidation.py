@@ -162,6 +162,85 @@ def _paused(rows) -> bool:
     return False
 
 
+def _distill(client, small_model: str, prompt: str) -> dict | None:
+    try:
+        response = client.messages.create(
+            model=small_model,
+            # generous budget: reasoning models (Kimi K2.6/K3, ...) spend a
+            # thinking block BEFORE the JSON, and this prompt carries the whole
+            # unconsolidated log (not one short message like the retrieval
+            # gate) — 600 was measured truncating kimi-k2.6 to a thinking-only
+            # reply (stop_reason=max_tokens, zero text blocks) on a 40-row backlog.
+            max_tokens=4096,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        text = "".join(b.text for b in response.content if b.type == "text")
+        if "{" not in text:  # a reasoning-only / truncated reply, not a parse error
+            return None
+        data = json.loads(text[text.index("{") : text.rindex("}") + 1])
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None  # never lose the log — it stays unconsolidated for next time
+
+
+def _acknowledge(conn, rows) -> None:
+    conn.execute(
+        f"UPDATE chat_log SET consolidated = 1 WHERE id IN ({','.join('?' * len(rows))})",
+        [r["id"] for r in rows],
+    )
+    conn.commit()
+
+
+def _keep_personal(conn, client, model, personal) -> list[dict]:
+    binding = (personal.session_id, personal.scope)
+    rows = conn.execute(
+        "SELECT id, role, content FROM chat_log WHERE session_id = ? AND memory_scope = ? "
+        "AND consolidated = 0 ORDER BY id LIMIT 16", binding,
+    ).fetchall()
+    if not rows:
+        return []
+    earlier = conn.execute(
+        "SELECT role, content FROM chat_log WHERE session_id = ? AND memory_scope = ? "
+        "AND id < ? ORDER BY id DESC LIMIT 6", (*binding, rows[0]["id"]),
+    ).fetchall()
+
+    def message(row):
+        content = tool_note.strip(row["content"]) if row["role"] == "assistant" else row["content"]
+        return {"role": row["role"], "content": content}
+
+    context = [message(r) for r in reversed(earlier)]
+    for m in context:
+        m["content"] = m["content"][-2000:]
+    # The last reply cannot have been confirmed yet. A prior recommendation can.
+    pending = [message(r) for r in rows if r["role"] == "user" or r["id"] < rows[-1]["id"]]
+    prompt = (
+        "You distill only decisions or preferences the USER states or confirms in new_messages. "
+        "Use earlier_context only to resolve references, including a new user confirmation of "
+        "an earlier assistant proposal. Keep the confirmed choice and its stated reason. "
+        "Never extract an assistant claim or an earlier fact merely because it appears. "
+        "Questions, chit-chat, searches and the assistant's operating state supply no new facts. "
+        "Use scope project for repository decisions and personal for cross-project preferences. "
+        "Write in the user's language. Return only JSON of the form "
+        '{"facts":[{"scope":"project","subject":"...","content":"..."}]}; use an empty list if none.\n'
+        + json.dumps({"earlier_context": context, "new_messages": pending}, ensure_ascii=False)
+    )
+    data = _distill(client, model, prompt)
+    facts = data.get("facts") if data else None
+    if not isinstance(facts, list) or any(
+        not isinstance(f, dict) or f.get("scope") not in ("personal", "project")
+        or not all(isinstance(f.get(k), str) and f[k].strip() for k in ("subject", "content")) for f in facts
+    ):
+        return []
+    kept = []
+    for fact in slot_gate.keep(facts):
+        if personal.keep(fact["subject"], fact["content"], fact["scope"]):
+            kept.append({"subject": fact["subject"], "content": fact["content"],
+                         "project": personal.project if fact["scope"] == "project" else None,
+                         "memory_id": None, "sent": None})
+    _acknowledge(conn, rows)
+    return kept
+
+
 def kept_if_due(
     conn,
     client: anthropic.Anthropic,
@@ -173,6 +252,7 @@ def kept_if_due(
     report: str = "",
     recalled: str = "",
     send_if_paused: Remember | None = None,
+    personal=None,
 ) -> list[dict]:
     """The facts this consolidation kept, each as {subject, content, project,
     memory_id, sent}. [] when it was not due or nothing was worth keeping.
@@ -203,8 +283,10 @@ def kept_if_due(
     the rest wait too, so a server that is down costs one timeout, not one
     per fact.
     """
+    if personal:
+        return _keep_personal(conn, client, small_model, personal)
     rows = conn.execute(
-        "SELECT id, role, content, meta FROM chat_log WHERE consolidated = 0 ORDER BY id"
+        "SELECT id, role, content, meta FROM chat_log WHERE consolidated = 0 AND memory_scope IS NULL ORDER BY id"
     ).fetchall()
     # spec 021 amendment E2: a batch with a turn capture did not take is due
     # at once, so a short paused conversation reaches Waku Memory now and not
@@ -235,23 +317,9 @@ def kept_if_due(
         prompt += REPORT_RULE.format(cap=REPORT_TURN_MAX_FACTS, report=report)
     if recalled:
         prompt += RECALL_RULE.format(recalled=recalled[:RECALL_PROMPT_CHARS])
-    try:
-        response = client.messages.create(
-            model=small_model,
-            # generous budget: reasoning models (Kimi K2.6/K3, ...) spend a
-            # thinking block BEFORE the JSON, and this prompt carries the whole
-            # unconsolidated log (not one short message like the retrieval
-            # gate) — 600 was measured truncating kimi-k2.6 to a thinking-only
-            # reply (stop_reason=max_tokens, zero text blocks) on a 40-row backlog.
-            max_tokens=4096,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        text = "".join(b.text for b in response.content if b.type == "text")
-        if "{" not in text:  # a reasoning-only / truncated reply, not a parse error
-            return []
-        distilled = json.loads(text[text.index("{") : text.rindex("}") + 1])
-    except Exception:
-        return []  # never lose the log — it stays unconsolidated for next time
+    distilled = _distill(client, small_model, prompt)
+    if distilled is None:
+        return []
 
     proposed = [f for f in distilled.get("facts", [])
                 if isinstance(f, dict) and f.get("subject") and f.get("content")]
@@ -312,11 +380,7 @@ def kept_if_due(
     if distilled.get("episode"):
         episodes.add(distilled["episode"], happened_at=date.today().isoformat())
 
-    conn.execute(
-        f"UPDATE chat_log SET consolidated = 1 WHERE id IN ({','.join('?' * len(rows))})",
-        [r["id"] for r in rows],
-    )
-    conn.commit()
+    _acknowledge(conn, rows)
     return out
 
 

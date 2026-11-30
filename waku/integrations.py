@@ -356,7 +356,12 @@ INTEGRATIONS: tuple[Integration, ...] = (
                           default="sqlite", options=("sqlite", "supabase")),
                  EnvField("SUPABASE_URL", "Project URL", required=True),
                  EnvField("SUPABASE_SERVICE_KEY", "Service key", required=True, secret=True,
-                          help="Embeddings also require OPENAI_API_KEY (optionally OPENAI_EMBED_MODEL).")),
+                          help="Waku uses this key to read and write private facts."),
+                 EnvField("WAKU_PERSONAL_MEMORY", "Project memory in T3", FieldKind.BOOL,
+                          help="Use after applying the private personal memory schema and scope migration."),
+                 EnvField("WAKU_OLLAMA_EMBED_MODEL", "Local Ollama embedding model",
+                          help="Set qwen3-embedding:4b to embed with Ollama on this computer. "
+                               "Leave empty to use OPENAI_API_KEY for embeddings.")),
                 "supabase", "supabase", "", ReloadMode.AGENT,
                 lambda env: env.get("WAKU_SEMANTIC_STORE") == "supabase", None),
     Integration("tavily", "Search & Observability", "Web search", "Search the web, through Tavily.",

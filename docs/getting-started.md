@@ -125,6 +125,28 @@ In T3 Code's provider settings, add an ACP provider named Waku. Choose
 this checkout. Leave the arguments empty. Select Waku in the main chat and
 send your message. Returning to a thread restores its own recent conversation.
 
+### Recall a decision on another Mac
+
+Use a dedicated Supabase project for personal memory. On a new project, run
+[`init_personal_memory.sql`](../sql/init_personal_memory.sql) in the SQL editor.
+Next, run [`scope_personal_facts.sql`](../sql/scope_personal_facts.sql). An
+existing private Waku database needs only the second script. It preserves
+older facts and labels their repository as unknown.
+
+On each Mac, set `WAKU_SEMANTIC_STORE=supabase`, `WAKU_PERSONAL_MEMORY=1`,
+`SUPABASE_URL` and `SUPABASE_SERVICE_KEY` in Waku's home configuration.
+For local embeddings, run `ollama pull qwen3-embedding:4b` and set
+`WAKU_OLLAMA_EMBED_MODEL=qwen3-embedding:4b`.
+
+Tell Waku what you decided in a repository and why. In a new T3 thread on
+the other Mac, open a clone with the same Git origin and ask for the reason.
+Branches and linked worktrees share decisions. A fork with a different origin
+has its own decisions. Waku follows local clone paths to the source repository.
+Without an origin, reinstalling Waku on the same machine preserves access
+through the original Git directory. Set a shared Git origin to recall decisions
+on a different machine or on a filesystem that lacks directory creation times.
+Personal preferences can be recalled in any folder.
+
 ## 4. Watch it remember
 
 Say *"Remember that Alex prefers morning meetings."* Quit, and restart. Then

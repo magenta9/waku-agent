@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from pathlib import Path
 
 from waku.config import Settings, load_settings
 from waku.db import connect
@@ -125,6 +126,16 @@ class Waku:
         self._turn_capture: str | None = None       # Waku Memory's capture state this turn
         self.stop_thread: threading.Thread | None = None      # the latest Stop
         self._stop_threads: list[threading.Thread] = []      # every one not yet joined
+
+    def open_project_session(self, session_id: str, folder: Path) -> None:
+        from waku.tools import notes
+
+        already_scoped = self.memory.personal is not None
+        self.memory.open_project(folder, session_id)
+        if self.memory.personal and not already_scoped:
+            self.tools.register(notes.make_tool(self.conn, self.memory, scoped=True))
+        if self.session.session_id != session_id:
+            self.session.switch(session_id)
 
     def close(self) -> None:
         """Release external resources (MCP subprocesses). Called when the

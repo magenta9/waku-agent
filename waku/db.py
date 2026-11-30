@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS chat_log (
     content TEXT NOT NULL,
     consolidated INTEGER DEFAULT 0,
     session_id TEXT DEFAULT 'default',
+    memory_scope TEXT,
     created_at TEXT DEFAULT (datetime('now'))
 );
 
@@ -166,6 +167,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE chat_log ADD COLUMN session_id TEXT DEFAULT 'default'")
         conn.commit()
     conn.execute("CREATE INDEX IF NOT EXISTS chat_log_session ON chat_log(session_id)")
+    if "memory_scope" not in cols:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not any(r[1] == "memory_scope" for r in conn.execute("PRAGMA table_info(chat_log)")):
+                conn.execute("ALTER TABLE chat_log ADD COLUMN memory_scope TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS chat_log_pending_scope "
+                 "ON chat_log(memory_scope, id) WHERE consolidated = 0")
     if "source" not in cols:
         # which gateway a message came in through (cli / voice / telegram / dashboard)
         conn.execute("ALTER TABLE chat_log ADD COLUMN source TEXT DEFAULT 'cli'")

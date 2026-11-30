@@ -32,7 +32,7 @@ class WakuAgent:
         self.conn = conn
         self.worker = worker
         self.waku = None
-        self.active = set()
+        self.active = {}
         self.turns = {}
 
     def on_connect(self, conn):
@@ -50,15 +50,20 @@ class WakuAgent:
         with self.conn:
             self.conn.execute("INSERT INTO acp_sessions(id, cwd) VALUES (?, ?)",
                               (session_id, str(Path(cwd).resolve())))
-        self.active.add(session_id)
+        self.active[session_id] = Path(cwd).resolve()
         return schema.NewSessionResponse(session_id=session_id)
 
     async def load_session(self, session_id, cwd, **kwargs):
         from waku.memory import tool_note
+        from waku.memory.project import ProjectIdentityError, thread_project
 
         row = self.conn.execute("SELECT cwd FROM acp_sessions WHERE id = ?", (session_id,)).fetchone()
         if row is None or row["cwd"] != str(Path(cwd).resolve()):
             raise acp.RequestError.resource_not_found()
+        try:
+            thread_project(self.conn, session_id, Path(cwd), replay=True)
+        except ProjectIdentityError as error:
+            raise acp.RequestError.invalid_request({"reason": str(error)}) from None
         for role, message in self.conn.execute(
             "SELECT role, content FROM chat_log WHERE session_id = ? ORDER BY id", (session_id,)
         ):
@@ -68,7 +73,7 @@ class WakuAgent:
             await self.client.session_update(
                 session_id=session_id, update=chunk(content=schema.TextContentBlock(text=message)),
             )
-        self.active.add(session_id)
+        self.active[session_id] = Path(cwd).resolve()
         return schema.LoadSessionResponse()
 
     def _respond(self, session_id, text, cancelled):
@@ -79,8 +84,7 @@ class WakuAgent:
         observe(None, None)
         if self.waku is None:
             self.waku = self.factory()
-        if self.waku.session.session_id != session_id:
-            self.waku.session.switch(session_id)
+        self.waku.open_project_session(session_id, self.active[session_id])
         return self.waku.respond(text, source="acp", observer=observe).reply
 
     async def prompt(self, session_id, prompt, **kwargs):
@@ -93,6 +97,8 @@ class WakuAgent:
         text = "\n".join(block.text for block in prompt)
         if not text.strip():
             raise acp.RequestError.invalid_params({"reason": "Empty message"})
+        from waku.memory.project import ProjectIdentityError
+
         cancelled = self.turns[session_id] = Event()
         try:
             loop = asyncio.get_running_loop()
@@ -103,6 +109,8 @@ class WakuAgent:
                 session_id=session_id, update=schema.AgentMessageChunk(content=schema.TextContentBlock(text=reply)),
             )
             return schema.PromptResponse(stop_reason="end_turn")
+        except ProjectIdentityError as error:
+            raise acp.RequestError.invalid_request({"reason": str(error)}) from None
         except TurnCancelled:
             return schema.PromptResponse(stop_reason="cancelled")
         except Exception:

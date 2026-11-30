@@ -1,0 +1,62 @@
+"""Offline ACP peer for project memory evals. Send embeddings to the test HTTP endpoint."""
+
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import openai
+
+from evals.helpers import make_waku, response, text_block, tool_block
+from waku.gateway.acp import serve
+
+
+def extract(prompt):
+    transcript = json.loads(prompt.split("\n", 1)[1])
+    stated = "\n".join(m["content"] for m in transcript["new_messages"] if m["role"] == "user")
+    facts = []
+    if "蓝莓部署" in stated and "选择数据库" in stated:
+        facts.append({"subject": "数据库", "content": "选择 Supabase 因为蓝莓部署需要换机恢复。", "scope": "project"})
+    if "喜欢先看结论" in stated:
+        facts.append({"subject": "汇报", "content": "喜欢先看结论。", "scope": "personal"})
+    if "九月蓝茶" in stated:
+        fact = {"subject": "茶", "content": "九月蓝茶"}
+        if "再试一次" in stated:
+            fact["scope"] = "personal"
+        facts.append(fact)
+    if "好，就按推荐方案做" in stated and any("HTTP 429" in m["content"] for m in transcript["earlier_context"]):
+        facts.append({"subject": "API", "content": "限流时返回 HTTP 429，让客户端退避。", "scope": "project"})
+    return {"facts": facts, "episode": "", "company_research": False}
+
+
+def answer(**request):
+    user = request["messages"][-1]["content"]
+    if not request.get("tools"):
+        data = extract(user) if "distill" in user else {"retrieve": user.endswith("？"), "query": "数据库与汇报"}
+        return response([text_block(json.dumps(data))])
+    if user == "限流时怎么处理比较好？":
+        return response([text_block("建议返回 HTTP 429，让客户端退避。")])
+    if user == "请用工具查旧记录":
+        return response([tool_block("manage_memory", {"action": "search", "query": "数据库"})], stop_reason="tool_use")
+    if isinstance(user, str) and user.startswith("manage "):
+        _, action, fact_id = user.split()
+        args = {"action": action, "id": int(fact_id), "content": "更正后的内容"}
+        return response([tool_block("manage_memory", args)], stop_reason="tool_use")
+    if isinstance(user, list):
+        return response([text_block(str(user[-1]["content"]))])
+    system = request["system"]
+    if not isinstance(system, str):
+        system = "\n".join(block["text"] for block in system)
+    return response([text_block(system.partition("Relevant memory:\n")[2] or "没有记忆")])
+
+
+def factory():
+    return make_waku(Path(os.environ["WAKU_HOME"]), semantic_store="supabase",
+                     client=SimpleNamespace(messages=SimpleNamespace(create=answer)))
+
+
+if __name__ == "__main__":
+    embeddings = openai.OpenAI(base_url=os.environ["SUPABASE_URL"] + "/v1", api_key="test")
+    with patch("openai.OpenAI", return_value=embeddings):
+        serve(factory)

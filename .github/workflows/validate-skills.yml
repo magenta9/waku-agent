@@ -46,7 +46,7 @@ jobs:
           fi
 
       - name: Install
-        run: pip install -e '.[dev,hosted,acp]'
+        run: pip install -e '.[dev,hosted,acp,supabase]'
       - name: Lint (ruff)
         run: python -m ruff check waku evals scripts hosted
       - name: Validate skills (community PRs land here)

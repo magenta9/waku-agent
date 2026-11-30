@@ -42,12 +42,9 @@ def _sqlite_store(tmp_path):
 
 
 def _supabase_store(tmp_path):
-    """Opt-in only. Needs a Supabase project AND an OpenAI key (embeddings are
-    billed per call), so it is gated on an explicit env var rather than on the
-    credentials happening to be present — a maintainer with a populated .env
-    should not start paying for embeddings by running the test suite."""
+    """Opt in to writing test facts to a real project using its configured embedding model."""
     if os.getenv("WAKU_TEST_SUPABASE") != "1":
-        pytest.skip("set WAKU_TEST_SUPABASE=1 (plus SUPABASE_* and OPENAI_API_KEY) to include it")
+        pytest.skip("set WAKU_TEST_SUPABASE=1 with a dedicated Supabase test project")
     from waku.config import Settings
     from waku.memory.semantic.supabase_store import SupabaseFactStore
 

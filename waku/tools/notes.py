@@ -31,8 +31,12 @@ def _reason(exc: Exception) -> str:
     return first[:REASON_MAX] or type(exc).__name__
 
 
-def make_tool(conn: sqlite3.Connection, memory=None) -> Tool:
-    def save_note(subject: str, content: str) -> str:
+def make_tool(conn: sqlite3.Connection, memory=None, *, scoped: bool = False) -> Tool:
+    def save_note(subject: str, content: str, scope: str = "") -> str:
+        if scoped:
+            if memory.personal.keep(subject, content, scope):
+                return f"Saved in your {scope} memory in Supabase."
+            return "A project decision needs a repository. Personal preferences can be saved in any folder."
         subject = subject.lower().strip()
         # Read at call time: app.py sets `memory.remember` after the tool
         # registry is built, once the Waku Memory connection exists.
@@ -66,7 +70,7 @@ def make_tool(conn: sqlite3.Connection, memory=None) -> Tool:
         suffix = f" (id {memory_id})" if memory_id else ""
         return f"Saved here and in Waku Memory{suffix}."
 
-    return Tool(
+    tool = Tool(
         name="save_note",
         description=(
             "Save a durable fact to long-term memory. Use only when the user asks you to "
@@ -85,3 +89,10 @@ def make_tool(conn: sqlite3.Connection, memory=None) -> Tool:
         },
         fn=save_note,
     )
+    if scoped:
+        tool.input_schema["properties"]["scope"] = {
+            "type": "string", "enum": ["personal", "project"],
+            "description": "Personal for a cross-project preference; project for a repository decision and its reason.",
+        }
+        tool.input_schema["required"].append("scope")
+    return tool

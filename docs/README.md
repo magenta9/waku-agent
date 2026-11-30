@@ -60,6 +60,10 @@ New charts arrive with every video. If they help you,
 `scripts/whiteboard/build_*.py` generates the Waku boards so they match the
 hand-drawn masters; edit the builder, not the JSON.
 
+## Personal T3 Code deployment
+
+[The memory storage decision](adr/0001-personal-assistant-memory.md) explains how the planned deployment will preserve personal preferences across installations.
+
 ## Deliberately not in docs/
 
 - [../examples/](../examples/README.md) — short runnable lessons about Waku

@@ -62,6 +62,7 @@ class Memory:
         # episode_store: inject an already-built store (the dashboard caches ONE
         # NotionEpisodeStore process-wide — its constructor hits the network,
         # so building one per Memory would re-query Notion on every poll).
+        self.personal = None
         self.conn = conn
         self.settings = settings
         self.client = client
@@ -81,6 +82,13 @@ class Memory:
         # turn reaches Waku Memory twice. A paused turn's facts it still sends
         # (spec 021 amendment E2). app.py sets it.
         self.plugin_captures = False
+
+    def open_project(self, folder: Path, session_id: str) -> None:
+        if self.settings.personal_memory and self.settings.semantic_store == "supabase":
+            from waku.memory.project import thread_project
+            from waku.memory.semantic.personal import PersonalFacts
+
+            self.personal = PersonalFacts(self.facts, thread_project(self.conn, session_id, folder), session_id)
 
     @staticmethod
     def _make_fact_store(conn, settings):
@@ -125,14 +133,14 @@ class Memory:
             notify("gate", {"decision": "retrieve" if retrieve else "skip", "reason": reason})
         if not retrieve:
             return ""
-        facts = self.facts.search(query, self.settings.retrieval_top_k)
+        facts = (self.personal or self.facts).search(query, self.settings.retrieval_top_k)
         # Spec 005: Jev keeps only the facts that change the answer. Off by
         # default, and it fails open, so without WAKU_SLOT_GATE=jev this is
         # every fact, as before.
         facts, verdicts = slot_gate.select(message, facts)
         if notify and verdicts:
             notify("slot", {"verdicts": verdicts})
-        found = facts + self.episodes.search(query, top_k=3)
+        found = facts if self.personal else facts + self.episodes.search(query, top_k=3)
         return "\n".join(found)
 
     # ---- procedural
@@ -146,15 +154,16 @@ class Memory:
         """Store one exchange and return the assistant row's id, which
         `update_meta` takes once the turn's receipt is built."""
         import json as _json
+        scope = self.personal.scope if self.personal else None
         self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source) VALUES ('user', ?, ?, ?)",
-            (user_message, session_id, source),
+            "INSERT INTO chat_log (role, content, session_id, source, memory_scope) VALUES ('user', ?, ?, ?, ?)",
+            (user_message, session_id, source, scope),
         )
         # meta (gate/latency/iterations/tools) rides on the assistant row so a
         # reopened thread can render the full turn card, not just the text.
         row = self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, meta) VALUES ('assistant', ?, ?, ?, ?)",
-            (reply, session_id, source, _json.dumps(meta) if meta else None),
+            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope) VALUES ('assistant', ?, ?, ?, ?, ?)",
+            (reply, session_id, source, _json.dumps(meta) if meta else None, scope),
         )
         self.conn.commit()
         return row.lastrowid
@@ -287,6 +296,7 @@ class Memory:
             # again. save_note and the report upload still use self.remember:
             # the person asked for them.
             remember=None if self._server_extracts() else self.remember,
+            personal=self.personal,
             report=report,
             recalled=recalled,
             send_if_paused=self.remember if self._server_extracts() else None,

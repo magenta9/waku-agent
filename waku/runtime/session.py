@@ -145,6 +145,12 @@ class Session:
             parts.append("\nNot available here, so never call them: "
                          + ", ".join(unavailable_tools) + ".")
 
+        if self.memory and getattr(self.memory, "personal", None):
+            parts.append("For this T3 conversation, your durable project decisions and personal preferences "
+                         "are stored in the user's private Supabase project. SQLite holds local chat history. "
+                         "Only facts labeled as this project's decisions are evidence about this repository. "
+                         "A legacy fact has no known repository. Mention storage details only when asked.")
+
         if self.remember_tool:
             parts.append(one_tool_line(self.remember_tool))
         self.stable_prefix = "\n".join(parts)

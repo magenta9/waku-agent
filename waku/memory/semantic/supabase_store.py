@@ -8,7 +8,10 @@ this is the same table. Run sql/init_supabase.sql on a fresh project, then:
 
     pip install 'waku-agent[supabase]'
     WAKU_SEMANTIC_STORE=supabase  SUPABASE_URL=...  SUPABASE_SERVICE_KEY=...
-    OPENAI_API_KEY=...   # embeddings only (text-embedding-3-small, 1536d)
+    OPENAI_API_KEY=...   # default embedding provider
+
+For private personal memory, use sql/init_personal_memory.sql on a fresh project.
+Set WAKU_OLLAMA_EMBED_MODEL=qwen3-embedding:4b for local embeddings.
 
 When is this worth it over FTS5? When phrasing diverges from wording:
 "my business partner" should find "Alex is my cofounder". Keywords can't;
@@ -32,12 +35,25 @@ class SupabaseFactStore:
         self.supabase = create_client(
             os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"]
         )
-        self.openai = openai.OpenAI()  # reads OPENAI_API_KEY
-        self.embed_model = env_or("OPENAI_EMBED_MODEL", "text-embedding-3-small")
+        self.ollama_model = os.getenv("WAKU_OLLAMA_EMBED_MODEL", "").strip()
+        if self.ollama_model:
+            self.client = openai.OpenAI(base_url="http://127.0.0.1:11434/v1", api_key="ollama")
+        else:
+            self.client = openai.OpenAI()
+        self.embed_model = self.ollama_model or env_or("OPENAI_EMBED_MODEL", "text-embedding-3-small")
         self.top_k = settings.retrieval_top_k
 
-    def _embed(self, text: str) -> list[float]:
-        return self.openai.embeddings.create(model=self.embed_model, input=[text]).data[0].embedding
+    def embed(self, text: str, *, query: bool = False) -> list[float]:
+        if not self.ollama_model:
+            return self.client.embeddings.create(model=self.embed_model, input=[text]).data[0].embedding
+        if query and self.ollama_model.split(":")[0] == "qwen3-embedding":
+            text = ("Instruct: Given a question about the user, retrieve the personal "
+                    f"memory that answers it.\nQuery: {text}")
+        result = self.client.embeddings.create(model=self.ollama_model, input=[text], dimensions=1536)
+        vector = result.data[0].embedding
+        if len(vector) != 1536:
+            raise ValueError(f"Supabase requires 1536 embedding dimensions, received {len(vector)}")
+        return vector
 
     def add(self, subject: str, content: str, source: str = "user") -> None:
         # launch-rag column mapping: source=subject, text=the fact
@@ -46,7 +62,7 @@ class SupabaseFactStore:
                 "chunk_id": f"fact-{uuid.uuid4().hex[:12]}",
                 "source": subject.lower().strip(),
                 "text": content,
-                "embedding": self._embed(f"{subject}: {content}"),
+                "embedding": self.embed(f"{subject}: {content}"),
             },
             on_conflict="chunk_id",
         ).execute()
@@ -54,7 +70,7 @@ class SupabaseFactStore:
     def search(self, query: str, top_k: int = 4) -> list[str]:
         result = self.supabase.rpc(
             "match_chunks",
-            {"query_embedding": self._embed(query), "match_count": top_k},
+            {"query_embedding": self.embed(query, query=True), "match_count": top_k},
         ).execute()
         return [f"[{row['source']}] {row['text']}" for row in (result.data or [])]
 
@@ -107,7 +123,7 @@ class SupabaseFactStore:
         than an extra select on a query that already paid for an embedding."""
         ranked = self.supabase.rpc(
             "match_chunks",
-            {"query_embedding": self._embed(query), "match_count": top_k},
+            {"query_embedding": self.embed(query, query=True), "match_count": top_k},
         ).execute()
         chunk_ids = [r["chunk_id"] for r in (ranked.data or [])]
         if not chunk_ids:
@@ -127,38 +143,38 @@ class SupabaseFactStore:
             if c in by_chunk
         ]
 
-    def update(self, fact_id: int | str, content: str, subject: str | None = None) -> bool:
+    @staticmethod
+    def _visible(query, scopes: tuple[str, ...]):
+        if scopes:
+            return query.or_(f"memory_scope.is.null,memory_scope.in.({','.join(scopes)})")
+        return query
+
+    def update(self, fact_id: int | str, content: str, subject: str | None = None, *,
+               scopes: tuple[str, ...] = ()) -> bool:
         """Re-embeds. A vector store where update() rewrote the text but left
         the old embedding would keep answering the old question correctly and
         the new one not at all — the silent-wrong-answer failure this whole
         file is a reaction to."""
         column = self._column_for(fact_id)
-        current = (
-            self.supabase.table("rag_chunks").select("source").eq(column, fact_id).execute()
-        )
+        lookup = self.supabase.table("rag_chunks").select("source").eq(column, fact_id)
+        current = self._visible(lookup, scopes).execute()
         if not current.data:
             return False
         new_subject = (subject or current.data[0]["source"]).lower().strip()
-        result = (
+        change = (
             self.supabase.table("rag_chunks")
             .update({
                 "source": new_subject,
                 "text": content,
-                "embedding": self._embed(f"{new_subject}: {content}"),
+                "embedding": self.embed(f"{new_subject}: {content}"),
             })
             .eq(column, fact_id)
-            .execute()
         )
-        return bool(result.data)
+        return bool(self._visible(change, scopes).execute().data)
 
-    def delete(self, fact_id: int | str) -> bool:
-        result = (
-            self.supabase.table("rag_chunks")
-            .delete()
-            .eq(self._column_for(fact_id), fact_id)
-            .execute()
-        )
-        return bool(result.data)
+    def delete(self, fact_id: int | str, *, scopes: tuple[str, ...] = ()) -> bool:
+        change = self.supabase.table("rag_chunks").delete().eq(self._column_for(fact_id), fact_id)
+        return bool(self._visible(change, scopes).execute().data)
 
     def settle(self, timeout: float = 120.0) -> bool:
         """Already settled. The embedding is computed before the INSERT, so the

@@ -44,6 +44,7 @@ import anthropic
 
 from waku.memory import slot_gate, tool_note
 from waku.memory.episodic.store import SqliteEpisodeStore
+from waku.memory.forgetting import ScreeningUnavailable
 from waku.memory.semantic.store import SqliteFactStore
 
 SUMMARIZER_PROMPT = """\
@@ -194,26 +195,28 @@ def _acknowledge(conn, rows) -> None:
 def _keep_personal(conn, client, model, personal) -> list[dict]:
     binding = (personal.session_id, personal.scope)
     rows = conn.execute(
-        "SELECT id, role, content, created_at FROM chat_log WHERE session_id = ? AND memory_scope = ? "
+        "SELECT id, role, content, created_at, preference_observed_at FROM chat_log WHERE session_id = ? AND memory_scope = ? "
         "AND consolidated = 0 ORDER BY id LIMIT 16", binding,
     ).fetchall()
     if not rows:
         return []
     earlier = conn.execute(
-        "SELECT role, content FROM chat_log WHERE session_id = ? AND memory_scope = ? "
+        "SELECT role, content, created_at, preference_observed_at FROM chat_log WHERE session_id = ? AND memory_scope = ? "
         "AND id < ? ORDER BY id DESC LIMIT 6", (*binding, rows[0]["id"]),
     ).fetchall()
 
     def message(row):
         content = tool_note.strip(row["content"]) if row["role"] == "assistant" else row["content"]
-        return {"role": row["role"], "content": content}
+        return {"role": row["role"], "content": content, "recorded_at": row["preference_observed_at"]}
 
     context = [message(r) for r in reversed(earlier)]
-    for m in context:
-        m["content"] = m["content"][-2000:]
     # The last reply cannot have been confirmed yet. A prior recommendation can.
     pending = [{**message(r), "message_id": r["id"]} for r in rows if r["role"] == "user" or r["id"] < rows[-1]["id"]]
-    users = {r["id"]: r["created_at"] for r in rows if r["role"] == "user"}
+    context = personal.visible(context, for_extraction=True)
+    for m in context:
+        m["content"] = m["content"][-2000:]
+    pending = personal.visible(pending, for_extraction=True)
+    users = {r["id"]: r for r in rows if r["role"] == "user"}
     prompt = (
         "You distill only decisions or preferences the USER states or confirms in new_messages. "
         "Use earlier_context only to resolve references, including a new user confirmation of "
@@ -248,10 +251,11 @@ def _keep_personal(conn, client, model, personal) -> list[dict]:
                      "project": personal.project if fact["scope"] == "project" else None,
                      "memory_id": None, "sent": None})
     for source in sorted(by_source):
-        observed = datetime.fromisoformat(users[source])
+        trusted = users[source]["preference_observed_at"]
+        observed = datetime.fromisoformat(trusted or users[source]["created_at"])
         if observed.tzinfo is None:
             observed = observed.replace(tzinfo=UTC)
-        if not personal.keep_preferences(by_source[source], source, observed.isoformat(), client):
+        if not personal.keep_preferences(by_source[source], source, observed.isoformat(), client, trusted_time=bool(trusted)):
             return []
     _acknowledge(conn, rows)
     return kept
@@ -300,7 +304,10 @@ def kept_if_due(
     per fact.
     """
     if personal:
-        return _keep_personal(conn, client, small_model, personal)
+        try:
+            return _keep_personal(conn, client, small_model, personal)
+        except ScreeningUnavailable:
+            return []
     rows = conn.execute(
         "SELECT id, role, content, meta FROM chat_log WHERE consolidated = 0 AND memory_scope IS NULL ORDER BY id"
     ).fetchall()

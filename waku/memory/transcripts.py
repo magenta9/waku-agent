@@ -18,12 +18,13 @@ class ProjectTranscripts:
     def __init__(self, store: SupabaseFactStore):
         self.store = store
 
-    def save(self, exchange_id: str, project: str | None, user: str, reply: str) -> None:
+    def save(self, exchange_id: str, project: str | None, user: str, reply: str, recorded_at: str) -> None:
         rows = []
         for role, message in (("user", user), ("assistant", reply)):
             for part, start in enumerate(range(0, max(1, len(message)), PASSAGE_CHARS)):
                 content = message[start:start + PASSAGE_CHARS]
                 rows.append({"exchange_id": exchange_id, "role": role, "part": part, "project_scope": project,
+                             "preference_observed_at": recorded_at,
                              "content": content, "embedding": self.store.embed(content or role)})
         self.store.supabase.table("waku_transcript_passages").upsert(
             rows, on_conflict="exchange_id,role,part", ignore_duplicates=True, returning="minimal").execute()

@@ -135,6 +135,7 @@ older facts and labels their repository as unknown. Then run
 [`project_transcripts.sql`](../sql/project_transcripts.sql) to enable conversation recall, followed by
 [`transcript_retention.sql`](../sql/transcript_retention.sql) to configure its retention period. Apply
 [`preference_corrections.sql`](../sql/preference_corrections.sql) once to track personal preference changes.
+Then run [`forget_personal_preference.sql`](../sql/forget_personal_preference.sql) to enable selective forgetting.
 
 On each Mac, set `WAKU_SEMANTIC_STORE=supabase`, `WAKU_PERSONAL_MEMORY=1`,
 `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` in Waku's home configuration.
@@ -152,6 +153,12 @@ Personal preferences can be recalled in any folder. Tell Waku when a preference 
 For example, if you switch your default reply language from English to Chinese, new
 threads and installations use Chinese. Ask what you preferred before to recall the
 previous value. Waku can explain a change only when it has evidence for it.
+
+Ask Waku to forget a preference, such as your usual lunch. It removes matching
+personal facts and their former values. It keeps the topic and time of your
+request so older conversations cannot teach it the preference again. Waku
+can still use unrelated parts of those messages. Archived originals expire on
+their normal schedule. T3 retains its own thread history.
 
 To retain source messages, configure the local Ollama embedding model and set
 `WAKU_TRANSCRIPT_ARCHIVE=1` after running the transcript migration. With both

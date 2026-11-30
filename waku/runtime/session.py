@@ -124,7 +124,13 @@ class Session:
         byte after it changed once a minute and nothing could be cached."""
         from datetime import datetime
 
-        parts = [load_soul(self.settings),
+        soul = load_soul(self.settings)
+        personal = getattr(self.memory, "personal", None)
+        if personal and "## Learned rules" in soul and personal.forgotten:
+            base, _, learned = soul.partition("## Learned rules")
+            safe = personal.visible([{"content": learned}])[0]["content"]
+            soul = base + ("## Learned rules" + safe if safe.strip() else "")
+        parts = [soul,
                  # the agent should know its own brain — "what model are you?"
                  # is the first question every curious user asks
                  # A small local model asked "what model are you?" answered
@@ -200,7 +206,10 @@ class Session:
         block thousands of lines tall in a reopened thread (waku/memory/tool_note.py)."""
         record = reply
         if tool_calls:
-            record = f"{reply}\n{tool_note.note(tool_calls)}"
+            if source == "acp" and meta is None:
+                meta = {}
+            note = tool_note.note(tool_calls, meta=meta if source == "acp" else None)
+            record = f"{reply}\n{note}"
         self.history.append({"role": "user", "content": user_message})
         self.history.append({"role": "assistant", "content": record})
         if self.memory is None:

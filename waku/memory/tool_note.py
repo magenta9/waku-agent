@@ -52,14 +52,16 @@ def _short(text: object, limit: int) -> str:
     return f"{flat[:limit]}... [{len(flat) - limit} more chars]"
 
 
-def note(tool_calls: list[dict]) -> str:
+def note(tool_calls: list[dict], *, meta: dict | None = None) -> str:
     """The compact note for one turn's tool calls, or "" when there were none."""
     if not tool_calls:
         return ""
-    calls = "; ".join(
+    calls = [
         f"{c['tool']}({_short(c.get('args'), ARGS_MAX)}) -> {_short(c.get('output', ''), OUTPUT_MAX)}"
-        for c in tool_calls)
-    return f"{PREFIX}{calls}]"
+        for c in tool_calls]
+    if meta is not None:
+        meta["tool_note_lengths"] = [len(call) for call in calls]
+    return PREFIX + "; ".join(calls) + "]"
 
 
 def strip(record: str) -> str:
@@ -75,6 +77,25 @@ def clip(record: str) -> str:
     if i < 0 or len(record) - i <= NOTE_MAX:
         return record
     return record[:i] + _short(record[i:], NOTE_MAX - 1) + "]"
+
+
+def split_calls(record: str, lengths: list[int] | None) -> tuple[str, list[str]]:
+    """Use the boundaries recorded at execution. Treat older notes as one indivisible result."""
+    body, marker, tail = record.partition(PREFIX)
+    if not marker:
+        return body, []
+    if isinstance(lengths, list) and lengths and all(type(n) is int and n > 0 for n in lengths):
+        calls, offset = [], 0
+        for index, size in enumerate(lengths):
+            end = offset + size
+            delimiter = "]" if index == len(lengths) - 1 else "; "
+            if not tail.startswith(delimiter, end):
+                break
+            calls.append(tail[offset:end])
+            offset = end + len(delimiter)
+        if len(calls) == len(lengths) and offset == len(tail):
+            return body.rstrip(), calls
+    return body.rstrip(), [clip(marker + tail)[len(PREFIX):].removesuffix("]")]
 
 
 def cap_reply(record: str, limit: int) -> str:

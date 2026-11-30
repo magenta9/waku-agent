@@ -151,8 +151,8 @@ class Memory:
         if notify and verdicts:
             notify("slot", {"verdicts": verdicts})
         if excerpts is not None and self.personal and self.transcripts:
-            excerpts.extend(self.transcripts.missing_evidence(
-                client, self.settings.small_model, self.personal.project, message, facts))
+            passages = self.transcripts.missing_evidence(client, self.settings.small_model, self.personal.project, message, facts)
+            excerpts.extend(row for row in self.personal.visible(passages) if row["content"])
         found = facts if self.personal else facts + self.episodes.search(query, top_k=3)
         return "\n".join(found)
 
@@ -170,16 +170,19 @@ class Memory:
         from datetime import UTC, datetime
 
         scope = self.personal.scope if self.personal else None
+        observed = self.personal.started_at if self.personal else None
         recorded = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f" if scope else "%Y-%m-%d %H:%M:%S")
         self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, memory_scope, created_at) VALUES ('user', ?, ?, ?, ?, ?)",
-            (user_message, session_id, source, scope, recorded),
+            "INSERT INTO chat_log (role, content, session_id, source, memory_scope, created_at, preference_observed_at) "
+            "VALUES ('user', ?, ?, ?, ?, ?, ?)",
+            (user_message, session_id, source, scope, recorded, observed),
         )
         # meta (gate/latency/iterations/tools) rides on the assistant row so a
         # reopened thread can render the full turn card, not just the text.
         row = self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope, created_at) VALUES ('assistant', ?, ?, ?, ?, ?, ?)",
-            (reply, session_id, source, _json.dumps(meta) if meta else None, scope, recorded),
+            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope, created_at, preference_observed_at) "
+            "VALUES ('assistant', ?, ?, ?, ?, ?, ?, ?)",
+            (reply, session_id, source, _json.dumps(meta) if meta else None, scope, recorded, observed),
         )
         self.conn.commit()
         return row.lastrowid
@@ -194,6 +197,36 @@ class Memory:
         self.conn.commit()
 
     # ---- sessions (for the dashboard's chat history + "New chat")
+    def visible_history(self, session_id: str, limit: int) -> list[dict]:
+        import json
+
+        from waku.memory import tool_note
+
+        rows = self.conn.execute("SELECT role,content,meta,preference_observed_at AS recorded_at FROM chat_log "
+                                 "WHERE session_id=? ORDER BY id DESC LIMIT ?", (session_id, limit)).fetchall()
+        history = [dict(r) for r in reversed(rows)]
+        notes = []
+        for index, row in enumerate(history):
+            raw_meta = row.pop("meta")
+            if row["role"] == "assistant":
+                try:
+                    meta = json.loads(raw_meta or "{}")
+                except ValueError:
+                    meta = {}
+                lengths = meta.get("tool_note_lengths") if isinstance(meta, dict) else None
+                row["content"], calls = tool_note.split_calls(row["content"], lengths)
+                notes.extend({"index": index, "content": call, "recorded_at": row["recorded_at"]} for call in calls)
+        screened = self.personal.visible(history + notes)
+        safe_calls = {}
+        for original, checked in zip(notes, screened[len(history):]):
+            if checked["content"] and checked["content"] == original["content"]:
+                safe_calls.setdefault(original["index"], []).append(checked["content"])
+        messages = screened[:len(history)]
+        for index, calls in safe_calls.items():
+            note = tool_note.PREFIX + "; ".join(calls) + "]"
+            messages[index]["content"] = (messages[index]["content"] + "\n" + tool_note.clip(note)).lstrip("\n")
+        return [{"role": row["role"], "content": row["content"]} for row in messages if row["content"]]
+
     def session_history(self, session_id: str) -> list[tuple[str, str]]:
         """The (user, assistant) exchanges of one past session, in order — used
         to reload working memory when the user switches back to a conversation."""

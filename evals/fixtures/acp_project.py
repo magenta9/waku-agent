@@ -6,7 +6,7 @@ import re
 import subprocess
 import sys
 from contextlib import asynccontextmanager, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -24,7 +24,11 @@ PEER = Path(__file__).resolve().parent / "personal_acp_peer.py"
 def remote(archive):
     rows = [{"id": 1, "chunk_id": "old", "source": "旧事实", "text": "旧资料没有项目出处。", "memory_scope": None}]
 
+    exclusions = {}
     preferences = {"revision": 0, "progress": {}, "history": []}
+
+    def now():
+        return (datetime.now(UTC) + timedelta(seconds=archive.get("clock_offset", 0))).isoformat()
 
     def apply_preferences(params):
         session, source = params["source_session"], params["source_row"]
@@ -115,6 +119,10 @@ def remote(archive):
             return result
 
         def do_GET(self):
+            if self.path == "/hold-save":
+                archive["save_started"].set()
+                self.reply(archive["resume_save"].wait(25))
+                return
             self.reply(self.selected())
 
         def do_PATCH(self):
@@ -153,8 +161,20 @@ def remote(archive):
             elif path == "/rest/v1/waku_transcript_passages":
                 for row in body:
                     key = (row["exchange_id"], row["role"], row["part"])
-                    archive["rows"].setdefault(key, dict(row, day=archive["day"]))
+                    archive["rows"].setdefault(key, dict({"recorded_at": now()}, **row, day=archive["day"]))
                 self.reply([])
+            elif path == "/rest/v1/rpc/waku_forgetting_rules":
+                self.reply({"observed_at": now(), "rules": [{"topic": k, "forgotten_at": v} for k, v in exclusions.items()]})
+            elif path == "/rest/v1/rpc/forget_waku_preference":
+                if body["expected_revision"] != preferences["revision"]:
+                    self.reply("retry")
+                    return
+                exclusions[body["topic_name"]] = now()
+                ids = {r["id"] for r in rows if r["memory_scope"] == "personal" and r["id"] in body["fact_ids"]}
+                rows[:] = [r for r in rows if r["id"] not in ids]
+                preferences["history"] = [r for r in preferences["history"] if r["fact_id"] not in ids]
+                preferences["revision"] += 1
+                self.reply("forgotten")
             elif path == "/rest/v1/rpc/preference_candidates":
                 page = sorted((r for r in rows if r["memory_scope"] == "personal" and r["id"] > body["after_id"]),
                               key=lambda r: r["id"])[:16]
@@ -169,7 +189,8 @@ def remote(archive):
                 archive["calls"].append("transcripts")
                 selected = [r for r in archive["rows"].values()
                             if r["project_scope"] == body["wanted_project"] and r["day"] > archive["day"] - archive["days"]]
-                self.reply([{"role": r["role"], "content": r["content"]} for r in selected][:body["match_count"]])
+                self.reply([{"role": r["role"], "content": r["content"], "recorded_at": r.get("preference_observed_at", r.get("recorded_at"))}
+                            for r in selected][:body["match_count"]])
             elif path == "/rest/v1/rpc/match_personal_facts":
                 archive["calls"].append("facts")
                 visible = [r for r in rows if r["memory_scope"] in (None, "personal", body["project_scope"])]

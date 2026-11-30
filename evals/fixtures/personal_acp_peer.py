@@ -24,8 +24,19 @@ def extract(prompt):
         source = next(m["message_id"] for m in transcript["new_messages"]
                       if m["role"] == "user" and f"默认使用{language}" in m["content"])
         facts.append({"subject": "回复语言", "content": f"默认用{language}回复。", "scope": "personal", "source_id": source})
+    if "Lead with conclusions." in stated:
+        source = next(m["message_id"] for m in transcript["new_messages"] if m["role"] == "user" and "Lead with conclusions." in m["content"])
+        facts.append({"scope": "personal", "source_id": source, "subject": "reports",
+                      "content": "Lead with conclusions. Then show evidence."})
+    if "周五用蓝纸" in stated:
+        source = next(m["message_id"] for m in transcript["new_messages"] if m["role"] == "user" and "周五用蓝纸" in m["content"])
+        facts.append({"scope": "personal", "source_id": source, "subject": "纸张", "content": "周五用蓝纸。"})
+    if "午餐我只吃蜜柚沙拉" in stated:
+        src = next(m["message_id"] for m in transcript["new_messages"] if m["role"] == "user" and "午餐我只吃蜜柚沙拉" in m["content"])
+        facts.append({"subject": "午餐偏好", "content": "午餐只吃蜜柚沙拉。", "scope": "personal", "source_id": src})
     if "喜欢先看结论" in stated:
-        facts.append({"subject": "汇报", "content": "喜欢先看结论。", "scope": "personal"})
+        source = next(m["message_id"] for m in transcript["new_messages"] if m["role"] == "user" and "喜欢先看结论" in m["content"])
+        facts.append({"subject": "汇报", "content": "喜欢先看结论。", "scope": "personal", "source_id": source})
     if "九月蓝茶" in stated:
         fact = {"subject": "茶", "content": "九月蓝茶"}
         if "再试一次" in stated:
@@ -46,7 +57,17 @@ def answer(**request):
     if "retained project conversation" in str(request.get("system", "")) and not request.get("tools"):
         if "只列名字" in user:
             return response([text_block("The available facts are inconclusive.")])
-        return response([text_block("SEARCH" if "工位名的三个备选" in user else "ENOUGH")])
+        return response([text_block("SEARCH" if "工位名的三个备选" in user or "查当时的项目原话" in user else "ENOUGH")])
+    if isinstance(user, str) and user.startswith("Identify current personal facts"):
+        data = json.loads(user.split("\n", 1)[1])
+        return response([text_block(json.dumps({"ids": [r["id"] for r in data["candidates"] if "午餐" in r["source"]]}))])
+    if isinstance(user, str) and user.startswith("Screen private historical excerpts"):
+        if (Path(os.environ["WAKU_HOME"]) / "screen-unavailable").exists():
+            return response([text_block("inconclusive")])
+        rows = json.loads(user.split("\n", 1)[1])
+        safe = [r["id"] for r in rows if "蜜柚" not in r["text"] and "午餐" not in r["text"]]
+        mixed = [{"id": r["id"], "quote": "周五用蓝纸"} for r in rows if "蜜柚" in r["text"] and "周五用蓝纸" in r["text"]]
+        return response([text_block(json.dumps({"safe": safe, "partial": mixed}))])
     if isinstance(user, str) and user.startswith("Match one personal preference"):
         data = json.loads(user.split("\n", 1)[1])
         matches = [c for c in data["candidates"] if c["source"] == data["subject"]]
@@ -61,6 +82,24 @@ def answer(**request):
     defaults = ""
     if isinstance(user, str):
         user, _, defaults = user.partition("\n\nSaved reply defaults for this request")
+    if user in ("延迟保存我的午餐习惯。", "重新保存我的午餐习惯。"):
+        if user.startswith("延迟"):
+            from urllib.request import urlopen
+
+            with urlopen(os.environ["SUPABASE_URL"] + "/hold-save", timeout=30) as reply:
+                assert json.load(reply)
+        return response([tool_block("save_note", {"scope": "personal", "subject": "午餐偏好",
+                                                   "content": "午餐只吃蜜柚沙拉。"})], stop_reason="tool_use")
+    if user == "请忘掉我的午餐偏好。":
+        return response([tool_block("manage_memory", {"action": "forget", "subject": "午餐偏好"})], stop_reason="tool_use")
+    if user == "已经排过项目例会了吗？":
+        history = [m["content"] for m in request["messages"][:-1] if m["role"] == "assistant"]
+        if any("蜜柚" in h for h in history):
+            return response([text_block("蜜柚仍在。")])
+        seen = any("[tools used: create_event({'title': '项目例会'}) -> 已安排]" in h for h in history)
+        return response([text_block("已安排例会。" if seen else "未见工具记录。")])
+    if user == "请复述前面对话里提到的习惯。":
+        return response([text_block(str(request["messages"][:-1]))])
     if isinstance(user, str) and user.startswith("工位名暂定"):
         return response([text_block("我的第三个建议是春霭。")])
     if isinstance(user, str) and "Retained project messages" in user:

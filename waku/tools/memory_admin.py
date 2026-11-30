@@ -28,6 +28,10 @@ def make_manage_memory_tool(memory) -> Tool:
     def manage_memory(action: str, kind: str = "fact", id: int = 0,
                       query: str = "", content: str = "", subject: str = "", days: int | None = None) -> str:
         personal = getattr(memory, "personal", None)
+        if action == "forget" and personal:
+            if personal.forget(subject):
+                return "Forgot the requested preference. Older conversations cannot supply it for recall or extraction."
+            return "Could not verify the preference to forget. It has not been deleted."
         if action == "retention" and getattr(memory, "transcripts", None):
             from waku.ops.retention import configure
 
@@ -87,6 +91,11 @@ def make_manage_memory_tool(memory) -> Tool:
         },
         fn=manage_memory,
     )
+    if getattr(memory, "personal", None):
+        tool.input_schema["properties"]["action"]["enum"].append("forget")
+        tool.description += (" For a request to forget a personal preference, call forget using subject as the "
+                             "neutral setting or topic the user wants forgotten, omitting its former value. "
+                             "Use forget even if there is no current matching fact. Acknowledge without repeating the value.")
     if getattr(memory, "transcripts", None):
         tool.description += (" For EVERY explicit request to change remote transcript retention, call retention with the "
                              "requested days this turn, even when the user repeats a cancelled request. Omit days to "

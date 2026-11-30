@@ -136,8 +136,7 @@ class Waku:
         self.memory.open_project(folder, session_id)
         if self.memory.personal and not already_scoped:
             self.tools.register(notes.make_tool(self.conn, self.memory, scoped=True))
-            if self.memory.transcripts:
-                self.tools.register(memory_admin.make_manage_memory_tool(self.memory))
+            self.tools.register(memory_admin.make_manage_memory_tool(self.memory))
         if self.session.session_id != session_id:
             self.session.switch(session_id)
 
@@ -297,7 +296,7 @@ class Waku:
                                                source=source, meta=meta)
             if source == "acp" and row_id is not None and self.memory.transcripts:
                 self.memory.transcripts.save(f"{self.session.session_id}/{row_id}", self.memory.personal.project,
-                                             user_message, result.reply)
+                                             user_message, result.reply, self.memory.personal.started_at)
             if self.memory is not None:
                 # Spec 009 B: a turn that saved a report keeps at most two
                 # facts, about the person; the findings stay in the report.
@@ -482,6 +481,8 @@ class Waku:
         # come back via the retrieval gate + episodic memory when relevant.
         window = self.settings.history_turns * 2
         history = self.session.history[-window:]
+        if self.memory and self.memory.personal and self.memory.personal.forgotten:
+            history = self.memory.visible_history(self.session.session_id, window)
         # Spec 039 A3: a long earlier answer is re-sent cut, on every call of
         # every later turn; the chat log keeps it whole. Off (0) by default.
         if cap := self.settings.history_answer_chars:

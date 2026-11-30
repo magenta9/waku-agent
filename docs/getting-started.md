@@ -110,6 +110,21 @@ Telegram bot too.
 **Check:** send a message from the chat dock and watch the Overview diagram
 light up as it flows through the harness.
 
+### Chat in T3 Code on macOS
+
+Install the ACP extra alongside the extras you use for memory. For example,
+`uv sync --extra acp --extra supabase` installs the local T3 gateway and the
+Supabase client in this checkout. Set your model and API key in
+`~/.waku/.env`, or in `$WAKU_HOME/.env` if you set `WAKU_HOME`. The
+`waku-acp` command starts in Waku's home. If you configured MiniMax in
+the checkout's `.env`, copy its model settings and key into the home file
+so T3 can use them from any project.
+
+In T3 Code's provider settings, add an ACP provider named Waku. Choose
+**Local command** and enter the absolute path to `.venv/bin/waku-acp` in
+this checkout. Leave the arguments empty. Select Waku in the main chat and
+send your message. Returning to a thread restores its own recent conversation.
+
 ## 4. Watch it remember
 
 Say *"Remember that Alex prefers morning meetings."* Quit, and restart. Then

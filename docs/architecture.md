@@ -8,6 +8,7 @@ now with a file path on every box.
 flowchart TB
     subgraph GW["Gateway Interface — waku/gateway/"]
         CLI["cli.py (default)"]
+        ACP["acp.py (local T3 chat via waku-acp)"]
         VOICE["voice.py (wake word)"]
         TG["telegram.py · discord.py · whatsapp.py (optional)"]
     end
@@ -550,7 +551,8 @@ shows those instead. A proxy that does not know the turn leaves the estimate.
 - `waku/gateway/` — how text gets in and out: `cli.py`, `voice.py` (wake word),
   `telegram.py`, `discord.py` and `whatsapp.py`, started by `runner.py` and
   `supervisor.py`. Gateways only move text. Under `waku serve` the Telegram
-  handler writes an event instead of running the turn.
+  handler writes an event instead of running the turn. T3 Code starts
+  `acp.py` through the local `waku-acp` command for main-chat threads.
 - `waku/alwayson/` — the always-on path (spec 023): `events.py` (the inbox),
   `worker.py` (one worker, one run per session batch, the lock), `runs.py`
   (every run is a row), `approvals.py` (tool modes, parking a call, the

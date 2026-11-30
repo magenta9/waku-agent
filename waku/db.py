@@ -165,6 +165,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "session_id" not in cols:
         conn.execute("ALTER TABLE chat_log ADD COLUMN session_id TEXT DEFAULT 'default'")
         conn.commit()
+    conn.execute("CREATE INDEX IF NOT EXISTS chat_log_session ON chat_log(session_id)")
     if "source" not in cols:
         # which gateway a message came in through (cli / voice / telegram / dashboard)
         conn.execute("ALTER TABLE chat_log ADD COLUMN source TEXT DEFAULT 'cli'")

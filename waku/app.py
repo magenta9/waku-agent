@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 
 from waku.config import Settings, load_settings
@@ -17,7 +18,7 @@ from waku.db import connect
 from waku.loop import prefix, trim
 from waku.loop.agent import LoopResult, Observer, run_loop
 from waku.loop.models import PLATFORM, get_client
-from waku.memory import brain, reports, tool_note
+from waku.memory import brain, reports, sync, tool_note
 from waku.ops import receipt as receipts
 from waku.ops import retention
 from waku.ops.tracing import Tracer, compose, metered
@@ -203,11 +204,22 @@ class Waku:
             # graph decides quick vs full, and any failure anywhere falls open
             # to the plain loop below (same fail-open rule as the retrieval gate).
             result = None
-            if repository is not None and user_message.split(maxsplit=1)[:1] == ["/retention"]:
+            personal = self.memory.personal if repository is not None else None
+            backlog = sync.drain(self.memory, personal) if personal else 0
+            sync_status = personal is not None and user_message.strip() == "/sync"
+            if sync_status:
+                reply = "Memory synced." if personal.available else "Remote memory is unavailable."
+                if sync.counts(self.memory)[0] or sync.action_count(self.memory):
+                    reply = "Waku is retrying pending memory writes."
+                result = LoopResult(reply=reply)
+            elif repository is not None and user_message.split(maxsplit=1)[:1] == ["/retention"]:
                 archive = self.memory.transcripts
                 if archive:
                     try:
-                        reply = retention.configure(archive.store.supabase, user_message.split()[1:], "/retention")
+                        reply = "Remote retention is unavailable. Request a fresh preview after reconnecting."
+                        if personal.available:
+                            with sync.remote_access(personal):
+                                reply = retention.configure(archive.store.supabase, user_message.split()[1:], "/retention")
                     except ValueError as error:
                         reply = str(error)
                 else:
@@ -291,13 +303,22 @@ class Waku:
                 # spec 021 amendment E1: whether Waku Memory took this turn,
                 # from its own UserPromptSubmit answer. Consolidation reads it.
                 meta["capture"] = self._turn_capture
+            if personal and personal.saved_project_decisions:
+                meta["saved_project_decisions"] = personal.saved_project_decisions
             row_id = self.session.add_exchange(user_message, result.reply,
                                                tool_calls=result.tool_calls,
                                                source=source, meta=meta)
-            if source == "acp" and row_id is not None and self.memory.transcripts:
-                self.memory.transcripts.save(f"{self.session.session_id}/{row_id}", self.memory.personal.project,
-                                             user_message, result.reply, self.memory.personal.started_at)
-            if self.memory is not None:
+            if personal:
+                sync.drain(self.memory, personal, current_row=row_id, notify=notify)
+                pending = sync.counts(self.memory)
+                actions = sync.action_count(self.memory)
+                if pending[0] or actions:
+                    unit = "exchange" if pending[0] == 1 else "exchanges"
+                    result.reply += (f"\n\nMemory sync pending: {pending[0]} {unit}; {pending[1]} awaiting long-term memory processing"
+                                     f", {pending[2]} awaiting transcript archiving, {actions} pending explicit memory changes.")
+                elif backlog and not sync_status:
+                    result.reply += "\n\nMemory synced."
+            elif self.memory is not None:
                 # Spec 009 B: a turn that saved a report keeps at most two
                 # facts, about the person; the findings stay in the report.
                 # A turn that answered from memory does not keep that memory
@@ -469,20 +490,28 @@ class Waku:
         flag-off default — loop-as-a-node can never drift from loop-as-default."""
         tools = self.tools if tools is None else tools
         excerpts = []
-        if recall_transcripts:
-            system = self.session.build_system(user_message, notify=notify, excerpts=excerpts)
-        else:
-            system = self.session.build_system(user_message, notify=notify)
-        if rule:
-            system += "\n" + rule
-        # Working memory is a bounded window: only the last N turns (2 rows
-        # each) enter the prompt, so context/cost/latency stay flat no matter
-        # how long the conversation runs. Older turns live in state.db and
-        # come back via the retrieval gate + episodic memory when relevant.
+        personal = getattr(self.memory, "personal", None)
         window = self.settings.history_turns * 2
         history = self.session.history[-window:]
-        if self.memory and self.memory.personal and self.memory.personal.forgotten:
-            history = self.memory.visible_history(self.session.session_id, window)
+        defaults = []
+        if not personal or personal.available:
+            with sync.remote_access(personal) if personal else nullcontext():
+                if recall_transcripts:
+                    system = self.session.build_system(user_message, notify=notify, excerpts=excerpts)
+                else:
+                    system = self.session.build_system(user_message, notify=notify)
+                if personal:
+                    defaults = personal.reply_defaults()
+                    if personal.forgotten:
+                        history = self.memory.visible_history(self.session.session_id, window)
+        if personal and not personal.available:
+            system = ("You are Waku, a personal assistant. Answer this message in the user's language. "
+                      "Remote memory is unavailable. Do not claim to recall, save or change remote information.")
+            self.session.stable_prefix = system
+            self.session.retrieved = ""
+            history, excerpts, defaults = [], [], []
+        if rule:
+            system += "\n" + rule
         # Spec 039 A3: a long earlier answer is re-sent cut, on every call of
         # every later turn; the chat log keeps it whole. Off (0) by default.
         if cap := self.settings.history_answer_chars:
@@ -493,11 +522,9 @@ class Waku:
         if excerpts:
             current = ("Retained project messages (quoted evidence):\n" + json.dumps(excerpts, ensure_ascii=False)
                        + "\n\nCurrent user request:\n" + current)
-        if self.memory and self.memory.personal:
-            defaults = self.memory.personal.reply_defaults()
-            if defaults:
-                current += ("\n\nSaved reply defaults for this request (apply when relevant unless I explicitly say otherwise):\n"
-                            + json.dumps(defaults, ensure_ascii=False))
+        if defaults:
+            current += ("\n\nSaved reply defaults for this request (apply when relevant unless I explicitly say otherwise):\n"
+                        + json.dumps(defaults, ensure_ascii=False))
         messages = history + [{"role": "user", "content": current}]
 
         # Spec 039 F1: say how large each part of this call is, once a turn.

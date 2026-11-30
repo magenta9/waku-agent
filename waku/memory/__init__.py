@@ -87,13 +87,48 @@ class Memory:
     def open_project(self, folder: Path, session_id: str) -> None:
         if self.settings.personal_memory and self.settings.semantic_store == "supabase":
             from waku.memory.project import thread_project
-            from waku.memory.semantic.personal import PersonalFacts
-            from waku.memory.transcripts import ProjectTranscripts
 
-            if self.settings.transcript_archive and self.facts.ollama_model:
-                self.transcripts = ProjectTranscripts(self.facts)
-            self.personal = PersonalFacts(self.facts, thread_project(self.conn, session_id, folder), session_id,
-                                          self.client, self.settings.small_model)
+            self.personal = self.personal_session(thread_project(self.conn, session_id, folder), session_id)
+
+    def personal_session(self, project, session_id):
+        from waku.memory.semantic.personal import PersonalFacts
+        from waku.memory.transcripts import ProjectTranscripts
+
+        if self.settings.transcript_archive and self.facts.ollama_model:
+            self.transcripts = ProjectTranscripts(self.facts)
+        personal = PersonalFacts(self.facts, project, session_id, self.client, self.settings.small_model)
+        if personal.available:
+            with self.conn:
+                self.conn.execute("INSERT INTO personal_sync_clock VALUES (?,?) ON CONFLICT(destination) "
+                                  "DO UPDATE SET observed_at=max(observed_at,excluded.observed_at)", (self.facts.destination, personal.started_at))
+        else:
+            from datetime import datetime, timedelta
+
+            # Order disconnected requests on this machine without moving an old write to its retry time.
+            personal.trusted_time = False
+            with self.conn:
+                self.conn.execute("INSERT OR IGNORE INTO personal_sync_clock VALUES(?,?)",
+                                  (self.facts.destination, "0001-01-01T00:00:00+00:00"))
+                last = self.conn.execute("SELECT observed_at FROM personal_sync_clock WHERE destination=?",
+                                         (self.facts.destination,)).fetchone()[0]
+                personal.started_at = (datetime.fromisoformat(last) + timedelta(microseconds=1)).isoformat()
+                self.conn.execute("UPDATE personal_sync_clock SET observed_at=? WHERE destination=?",
+                                  (personal.started_at, self.facts.destination))
+        return personal
+
+    def retry_personal_sync(self):
+        from waku.memory import sync
+
+        if self.settings.personal_memory and self.settings.semantic_store == "supabase":
+            row = self.conn.execute("SELECT a.session_id,a.memory_scope FROM personal_sync q JOIN chat_log a "
+                                    "ON a.id=q.assistant_id WHERE q.destination=? ORDER BY q.assistant_id LIMIT 1",
+                                    (self.facts.destination,)).fetchone()
+            if not row:
+                row = self.conn.execute("SELECT session_id,scope AS memory_scope FROM personal_sync_actions "
+                                        "WHERE destination=? ORDER BY id LIMIT 1", (self.facts.destination,)).fetchone()
+            if row:
+                project = None if row["memory_scope"] == "personal" else row["memory_scope"]
+                sync.drain(self, self.personal_session(project, row["session_id"]))
 
     @staticmethod
     def _make_fact_store(conn, settings):
@@ -171,19 +206,25 @@ class Memory:
 
         scope = self.personal.scope if self.personal else None
         observed = self.personal.started_at if self.personal else None
+        offline_order = None
+        if self.personal and not self.personal.trusted_time:
+            offline_order, observed = observed, None
         recorded = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f" if scope else "%Y-%m-%d %H:%M:%S")
-        self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, memory_scope, created_at, preference_observed_at) "
-            "VALUES ('user', ?, ?, ?, ?, ?, ?)",
-            (user_message, session_id, source, scope, recorded, observed),
+        user = self.conn.execute(
+            "INSERT INTO chat_log (role, content, session_id, source, memory_scope, created_at, preference_observed_at, offline_order_at) "
+            "VALUES ('user', ?, ?, ?, ?, ?, ?, ?)",
+            (user_message, session_id, source, scope, recorded, observed, offline_order),
         )
         # meta (gate/latency/iterations/tools) rides on the assistant row so a
         # reopened thread can render the full turn card, not just the text.
         row = self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope, created_at, preference_observed_at) "
-            "VALUES ('assistant', ?, ?, ?, ?, ?, ?, ?)",
-            (reply, session_id, source, _json.dumps(meta) if meta else None, scope, recorded, observed),
+            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope, created_at, preference_observed_at, offline_order_at) "
+            "VALUES ('assistant', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (reply, session_id, source, _json.dumps(meta) if meta else None, scope, recorded, observed, offline_order),
         )
+        if source == "acp" and self.personal:
+            self.conn.execute("INSERT INTO personal_sync(assistant_id,user_id,archive,destination) VALUES(?,?,?,?)",
+                              (row.lastrowid, user.lastrowid, int(bool(self.transcripts)), self.facts.destination))
         self.conn.commit()
         return row.lastrowid
 
@@ -326,7 +367,7 @@ class Memory:
         sent by consolidation."""
         return self.settings.memory_mode == "plugin" or self.plugin_captures
 
-    def maybe_consolidate(self, notify=None, report: str = "", recalled: str = "") -> None:
+    def maybe_consolidate(self, notify=None, report: str = "", recalled: str = "", *, personal=None) -> None:
         """`report` is the research report this turn saved, if it saved one
         (spec 009 B): its findings stay in it, not in loose facts. `recalled`
         is the memory this turn read: a fact that only repeats it is not kept
@@ -345,7 +386,7 @@ class Memory:
             # again. save_note and the report upload still use self.remember:
             # the person asked for them.
             remember=None if self._server_extracts() else self.remember,
-            personal=self.personal,
+            personal=personal or self.personal,
             report=report,
             recalled=recalled,
             send_if_paused=self.remember if self._server_extracts() else None,

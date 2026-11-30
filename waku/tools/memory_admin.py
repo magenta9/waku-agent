@@ -29,9 +29,16 @@ def make_manage_memory_tool(memory) -> Tool:
                       query: str = "", content: str = "", subject: str = "", days: int | None = None) -> str:
         personal = getattr(memory, "personal", None)
         if action == "forget" and personal:
-            if personal.forget(subject):
+            from waku.memory.sync import write_action
+
+            forgotten = write_action(memory, "forget", subject)
+            if forgotten is None:
+                return "The forget request is pending on this machine. Remote deletion is unconfirmed."
+            if forgotten:
                 return "Forgot the requested preference. Older conversations cannot supply it for recall or extraction."
             return "Could not verify the preference to forget. It has not been deleted."
+        if personal and not personal.available:
+            return "Remote memory is unavailable. Retry this operation after the connection returns."
         if action == "retention" and getattr(memory, "transcripts", None):
             from waku.ops.retention import configure
 

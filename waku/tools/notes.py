@@ -34,7 +34,14 @@ def _reason(exc: Exception) -> str:
 def make_tool(conn: sqlite3.Connection, memory=None, *, scoped: bool = False) -> Tool:
     def save_note(subject: str, content: str, scope: str = "") -> str:
         if scoped:
-            if memory.personal.keep(subject, content, scope):
+            from waku.memory.sync import write_action
+
+            if scope not in ("personal", "project"):
+                return "Choose personal or project memory."
+            saved = write_action(memory, scope, subject, content)
+            if saved is None:
+                return "Saved on this machine for pending sync. Supabase has not confirmed the write."
+            if saved:
                 return f"Saved in your {scope} memory in Supabase."
             if scope == "personal":
                 return "The preference has not been saved. Its current setting could not be verified."

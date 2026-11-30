@@ -77,8 +77,44 @@ CREATE TABLE IF NOT EXISTS chat_log (
     session_id TEXT DEFAULT 'default',
     memory_scope TEXT,
     preference_observed_at TEXT,
+    offline_order_at TEXT,
     created_at TEXT DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS personal_sync_clock (
+    destination TEXT PRIMARY KEY,
+    observed_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS personal_sync_actions (
+    id INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL UNIQUE,
+    destination TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    content TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    trusted INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS personal_actions_by_destination ON personal_sync_actions(destination,id);
+CREATE TABLE IF NOT EXISTS personal_distillations (
+    first_id INTEGER PRIMARY KEY,
+    last_id INTEGER NOT NULL,
+    facts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS personal_sync (
+    assistant_id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    archive INTEGER NOT NULL,
+    destination TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS personal_sync_by_destination ON personal_sync(destination, assistant_id);
+CREATE INDEX IF NOT EXISTS personal_sync_by_user ON personal_sync(user_id);
+CREATE TRIGGER IF NOT EXISTS drop_personal_sync AFTER DELETE ON chat_log BEGIN
+    DELETE FROM personal_sync WHERE assistant_id=old.id OR user_id=old.id;
+    DELETE FROM personal_distillations WHERE first_id=old.id;
+END;
 
 -- The event inbox (spec 023). A handler under `waku serve` writes one row per
 -- incoming message and returns; the worker claims rows and starts a run.
@@ -168,7 +204,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE chat_log ADD COLUMN session_id TEXT DEFAULT 'default'")
         conn.commit()
     conn.execute("CREATE INDEX IF NOT EXISTS chat_log_session ON chat_log(session_id)")
-    for column in ("memory_scope", "preference_observed_at"):
+    for column in ("memory_scope", "preference_observed_at", "offline_order_at"):
         if column not in cols:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")

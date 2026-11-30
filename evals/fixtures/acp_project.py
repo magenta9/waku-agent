@@ -24,7 +24,9 @@ PEER = Path(__file__).resolve().parent / "personal_acp_peer.py"
 def remote(archive):
     rows = [{"id": 1, "chunk_id": "old", "source": "旧事实", "text": "旧资料没有项目出处。", "memory_scope": None}]
 
+    archive["facts"] = rows
     exclusions = {}
+    applied_forgets = set()
     preferences = {"revision": 0, "progress": {}, "history": []}
 
     def now():
@@ -95,6 +97,9 @@ def remote(archive):
             pass
 
         def reply(self, obj):
+            if self.command == "POST" and urlsplit(self.path).path == archive.get("drop_ack"):
+                self.send_error(503, "Response lost")
+                return
             data = json.dumps(obj).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -106,7 +111,9 @@ def remote(archive):
             params = parse_qs(urlsplit(self.path).query)
             result = rows
             if "id" in params:
-                result = [r for r in result if f"eq.{r['id']}" == params["id"][0]]
+                value = params["id"][0]
+                ids = value.removeprefix("in.(").removesuffix(")").split(",") if value.startswith("in.") else [value.removeprefix("eq.")]
+                result = [r for r in result if str(r["id"]) in ids]
             if "or" in params:
                 scopes = re.fullmatch(r"\(memory_scope.is.null,memory_scope.in.\(([^()]+)\)\)", params["or"][0])
                 assert scopes
@@ -123,7 +130,7 @@ def remote(archive):
                 archive["save_started"].set()
                 self.reply(archive["resume_save"].wait(25))
                 return
-            self.reply(self.selected())
+            self.reply([{"project_source_at": None, **row} for row in self.selected()])
 
         def do_PATCH(self):
             updated = self.selected()
@@ -149,28 +156,54 @@ def remote(archive):
         def do_POST(self):
             path = urlsplit(self.path).path
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if path.startswith("/rest/") and archive.get("offline"):
+                self.send_error(503, "Memory unavailable")
+                return
             if path == "/v1/embeddings":
                 archive["embedded"].extend(body["input"])
                 self.reply({"model": "qwen3-embedding:4b", "data": [
-                    {"object": "embedding", "index": 0, "embedding": [0.1] * 1536}]})
+                    {"object": "embedding", "index": 0, "embedding": [0.2 if "蜜柚" in body["input"][0] else 0.1] * 1536}]})
+            elif path == "/rest/v1/rpc/keep_waku_project_decision":
+                if body["expected_revision"] != preferences["revision"]:
+                    self.reply("retry")
+                    return
+                old = next((r for r in rows if r["chunk_id"] == body["fact_key"]), None)
+                if old is None or (old.get("since") or "") <= (body["source_time"] or ""):
+                    if body["statement"] is None:
+                        if old:
+                            rows.remove(old)
+                    else:
+                        if old is None:
+                            old = {"id": max((r["id"] for r in rows), default=0) + 1, "chunk_id": body["fact_key"]}
+                            rows.append(old)
+                        old.update(memory_scope=body["project_key"], source=body["subject"], text=body["statement"],
+                                   embedding=body["embedding"], since=body["source_time"], project_source_at=body["source_time"])
+                self.reply("saved" if body["statement"] is not None else "withheld")
             elif path == "/rest/v1/rag_chunks":
                 row = dict(body, id=max((r["id"] for r in rows), default=0) + 1)
                 if not any(old["chunk_id"] == row["chunk_id"] for old in rows):
                     rows.append(row)
                 self.reply([row])
-            elif path == "/rest/v1/waku_transcript_passages":
-                for row in body:
+            elif path == "/rest/v1/rpc/waku_transcript_cutoff":
+                self.reply((datetime.fromisoformat(now()) - timedelta(days=archive["days"])).isoformat())
+            elif path in ("/rest/v1/waku_transcript_passages", "/rest/v1/rpc/restore_waku_passages"):
+                for row in body if isinstance(body, list) else body["passages"]:
                     key = (row["exchange_id"], row["role"], row["part"])
                     archive["rows"].setdefault(key, dict({"recorded_at": now()}, **row, day=archive["day"]))
                 self.reply([])
             elif path == "/rest/v1/rpc/waku_forgetting_rules":
-                self.reply({"observed_at": now(), "rules": [{"topic": k, "forgotten_at": v} for k, v in exclusions.items()]})
-            elif path == "/rest/v1/rpc/forget_waku_preference":
+                self.reply({"observed_at": now(), "revision": preferences["revision"], "rules": [{"topic": k, "forgotten_at": v} for k, v in exclusions.items()]})
+            elif path == "/rest/v1/rpc/forget_waku_preference_once":
+                if body["request_key"] in applied_forgets:
+                    self.reply("forgotten")
+                    return
                 if body["expected_revision"] != preferences["revision"]:
                     self.reply("retry")
                     return
-                exclusions[body["topic_name"]] = now()
-                ids = {r["id"] for r in rows if r["memory_scope"] == "personal" and r["id"] in body["fact_ids"]}
+                applied_forgets.add(body["request_key"])
+                cutoff = min(now(), body["requested_at"])
+                exclusions[body["topic_name"]] = max(cutoff, exclusions.get(body["topic_name"], ""))
+                ids = {r["id"] for r in rows if r["memory_scope"] == "personal" and r["id"] in body["fact_ids"] and r.get("since", "") <= cutoff}
                 rows[:] = [r for r in rows if r["id"] not in ids]
                 preferences["history"] = [r for r in preferences["history"] if r["fact_id"] not in ids]
                 preferences["revision"] += 1

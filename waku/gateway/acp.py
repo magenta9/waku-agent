@@ -121,6 +121,22 @@ class WakuAgent:
         if session_id in self.turns:
             self.turns[session_id].set()
 
+    def _retry_pending(self):
+        if self.waku is None:
+            self.waku = self.factory()
+        self.waku.memory.retry_personal_sync()
+
+    async def retry_pending(self, interval):
+        import logging
+
+        while True:
+            await asyncio.sleep(interval)
+            if not self.turns and self.conn.execute("SELECT 1 FROM personal_sync UNION ALL SELECT 1 FROM personal_sync_actions LIMIT 1").fetchone():
+                try:
+                    await asyncio.get_running_loop().run_in_executor(self.worker, self._retry_pending)
+                except Exception:
+                    logging.getLogger(__name__).exception("Personal memory retry failed")
+
     def close(self):
         if self.waku is not None:
             try:
@@ -129,7 +145,7 @@ class WakuAgent:
                 self.waku.conn.close()
 
 
-def serve(factory):
+def serve(factory, *, retry_interval=30):
     from waku.config import load_settings
     from waku.db import connect
 
@@ -139,9 +155,12 @@ def serve(factory):
             conn.execute("CREATE TABLE IF NOT EXISTS acp_sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL)")
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="waku-acp") as worker:
                 agent = WakuAgent(factory, conn, worker)
+                retry = asyncio.create_task(agent.retry_pending(retry_interval))
                 try:
                     await acp.run_agent(agent, input_stream=writer, output_stream=reader)
                 finally:
+                    retry.cancel()
+                    await asyncio.gather(retry, return_exceptions=True)
                     for event in agent.turns.values():
                         event.set()
                     await asyncio.get_running_loop().run_in_executor(worker, agent.close)

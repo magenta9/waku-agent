@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 from waku.memory.semantic.supabase_store import SupabaseFactStore
 
@@ -18,7 +19,13 @@ class ProjectTranscripts:
     def __init__(self, store: SupabaseFactStore):
         self.store = store
 
-    def save(self, exchange_id: str, project: str | None, user: str, reply: str, recorded_at: str) -> None:
+    def save(self, exchange_id: str, project: str | None, user: str, reply: str, recorded_at: str | None,
+             *, original_time: str | None = None) -> None:
+        if original_time:
+            original_time = datetime.fromisoformat(original_time).replace(tzinfo=UTC).isoformat()
+            cutoff = self.store.supabase.rpc("waku_transcript_cutoff", {}).execute().data
+            if datetime.fromisoformat(original_time) <= datetime.fromisoformat(cutoff):
+                return
         rows = []
         for role, message in (("user", user), ("assistant", reply)):
             for part, start in enumerate(range(0, max(1, len(message)), PASSAGE_CHARS)):
@@ -26,6 +33,9 @@ class ProjectTranscripts:
                 rows.append({"exchange_id": exchange_id, "role": role, "part": part, "project_scope": project,
                              "preference_observed_at": recorded_at,
                              "content": content, "embedding": self.store.embed(content or role)})
+        if original_time:
+            self.store.supabase.rpc("restore_waku_passages", {"passages": rows, "original_time": original_time}).execute()
+            return
         self.store.supabase.table("waku_transcript_passages").upsert(
             rows, on_conflict="exchange_id,role,part", ignore_duplicates=True, returning="minimal").execute()
 

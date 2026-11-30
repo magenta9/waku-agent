@@ -19,6 +19,8 @@ def extract(prompt):
     facts = []
     if "蓝莓部署" in stated and "选择数据库" in stated:
         facts.append({"subject": "数据库", "content": "选择 Supabase 因为蓝莓部署需要换机恢复。", "scope": "project"})
+    if "保留三份回滚包" in stated:
+        facts.append({"subject": "回滚", "content": "保留三份回滚包。", "scope": "project"})
     if "默认使用英文" in stated or "默认使用中文" in stated:
         language = "中文" if "默认使用中文" in stated else "英文"
         source = next(m["message_id"] for m in transcript["new_messages"]
@@ -58,6 +60,10 @@ def answer(**request):
         if "只列名字" in user:
             return response([text_block("The available facts are inconclusive.")])
         return response([text_block("SEARCH" if "工位名的三个备选" in user or "查当时的项目原话" in user else "ENOUGH")])
+    if isinstance(user, str) and user.startswith("Compare extracted project decisions"):
+        data = json.loads(user.split("\n", 1)[1])
+        return response([text_block(json.dumps({"additional": [i for i, f in enumerate(data["proposed"])
+                                                          if "蓝莓部署" not in f["content"]]}))])
     if isinstance(user, str) and user.startswith("Identify current personal facts"):
         data = json.loads(user.split("\n", 1)[1])
         return response([text_block(json.dumps({"ids": [r["id"] for r in data["candidates"] if "午餐" in r["source"]]}))])
@@ -90,6 +96,19 @@ def answer(**request):
                 assert json.load(reply)
         return response([tool_block("save_note", {"scope": "personal", "subject": "午餐偏好",
                                                    "content": "午餐只吃蜜柚沙拉。"})], stop_reason="tool_use")
+    if isinstance(user, str) and user.startswith("请记住蓝莓部署"):
+        return response([tool_block("save_note", {"scope": "project", "subject": "部署方案",
+                                                  "content": "蓝莓部署要跨机恢复，因此采用 Supabase。"})],
+                        stop_reason="tool_use")
+    if user == "保存项目午餐。":
+        return response([tool_block("save_note", {"scope": "project", "subject": "午餐",
+                                                  "content": "午餐我只吃蜜柚沙拉。"})], stop_reason="tool_use")
+    if user == "保存供餐决定和理由。":
+        return response([tool_block("save_note", {"scope": "project", "subject": "供餐",
+                                                  "content": "供餐选甲方。午餐我只吃蜜柚沙拉。"})], stop_reason="tool_use")
+    if user == "请保存我的纸张偏好。":
+        return response([tool_block("save_note", {"scope": "personal", "subject": "纸张", "content": "用紫纸。"})],
+                        stop_reason="tool_use")
     if user == "请忘掉我的午餐偏好。":
         return response([tool_block("manage_memory", {"action": "forget", "subject": "午餐偏好"})], stop_reason="tool_use")
     if user == "已经排过项目例会了吗？":
@@ -146,4 +165,4 @@ if __name__ == "__main__":
     sys.addaudithook(audit)
     embeddings = openai.OpenAI(base_url=os.environ["SUPABASE_URL"] + "/v1", api_key="test")
     with patch("openai.OpenAI", return_value=embeddings):
-        serve(factory)
+        serve(factory, retry_interval=float(os.getenv("TEST_RETRY_INTERVAL", "30")))

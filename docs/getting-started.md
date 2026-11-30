@@ -136,6 +136,7 @@ older facts and labels their repository as unknown. Then run
 [`transcript_retention.sql`](../sql/transcript_retention.sql) to configure its retention period. Apply
 [`preference_corrections.sql`](../sql/preference_corrections.sql) once to track personal preference changes.
 Then run [`forget_personal_preference.sql`](../sql/forget_personal_preference.sql) to enable selective forgetting.
+Apply [`restore_personal_transcripts.sql`](../sql/restore_personal_transcripts.sql) for offline recovery.
 
 On each Mac, set `WAKU_SEMANTIC_STORE=supabase`, `WAKU_PERSONAL_MEMORY=1`,
 `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` in Waku's home configuration.
@@ -169,6 +170,22 @@ example, ask which names you considered before choosing one. Expired passages
 drop out of searches immediately. A database job deletes them every 15 minutes,
 even while your Mac is off. Long-term facts and local chat history keep their
 own lifetimes.
+
+If Supabase is unreachable and your chat model is online, Waku can answer your
+current message. It withholds older context when it cannot check the latest
+forget requests. The reply shows how many exchanges and explicit memory changes
+are waiting in your local Waku home. Keep that home until sync finishes.
+Send `/sync` to retry and see the status. Waku also retries on the next turn and
+every 30 seconds while the ACP provider is running and idle. Another thread on
+the same installation can finish the work after a restart.
+
+Each pending exchange belongs to its original Supabase project. Waku keeps
+long-term decisions even if their source messages expire before reconnection.
+Turning off transcript archiving pauses queued uploads. Preference corrections
+and forget requests on another installation still apply when old messages return.
+An offline forget covers information up to this installation's last contact with
+Supabase. A value saved later on another machine takes precedence. On a new
+installation, reconnect before requesting a forget that should cover existing remote memories.
 
 Ask Waku to keep remote conversations for seven days, or send `/retention 7`
 in the T3 chat. From a terminal, use `waku config retention 7`. Both change

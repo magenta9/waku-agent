@@ -15,11 +15,19 @@ class PersonalFacts:
         self.store = store
         self.project = project
         self.session_id = session_id
+        self.saved_project_decisions = []
         self.client = client
         self.model = model
-        context = self.store.supabase.rpc("waku_forgetting_rules", {}).execute().data
-        self.started_at = context["observed_at"]
-        self.forgotten = context["rules"]
+        from waku.memory.sync import remote_access
+
+        self.trusted_time = True
+        self.available = True
+        self.started_at = None
+        self.forgotten = []
+        with remote_access(self):
+            context = self.store.supabase.rpc("waku_forgetting_rules", {}).execute().data
+            self.started_at = context["observed_at"]
+            self.forgotten = context["rules"]
 
     @property
     def scope(self) -> str:
@@ -28,7 +36,7 @@ class PersonalFacts:
     def visible(self, rows: list[dict], *, for_extraction=False) -> list[dict]:
         return visible_messages(rows, self.forgotten, self.client, self.model, for_extraction=for_extraction)
 
-    def forget(self, topic: str) -> bool:
+    def forget(self, topic: str, *, request_id: str) -> bool | None:
         topic = topic.strip()
         if not topic or len(topic) > 240:
             return False
@@ -48,37 +56,49 @@ class PersonalFacts:
                     ids = decision.get("ids") if decision else None
                     known = {r["id"] for r in candidates}
                     if not isinstance(ids, list) or any(type(n) is not int or n not in known for n in ids):
-                        return False
+                        return None
                     targets.extend(ids)
                 if page["next"] is None:
                     break
                 page = rpc("preference_candidates", {"after_id": page["next"]}).execute().data
             if page["revision"] == revision:
-                status = rpc("forget_waku_preference", {
+                status = rpc("forget_waku_preference_once", {
+                    "request_key": request_id, "requested_at": self.started_at,
                     "topic_name": topic, "fact_ids": targets, "expected_revision": revision,
                 }).execute().data
                 if status == "forgotten":
                     self.forgotten = rpc("waku_forgetting_rules", {}).execute().data["rules"]
                     return True
-        return False
+        return None
 
-    def keep(self, subject: str, content: str, kind: str) -> bool:
+    def keep(self, subject: str, content: str, kind: str) -> bool | None:
         if kind == "personal":
-            return self.keep_preferences([{"subject": subject, "content": content}], observed_at=self.started_at)
-        elif kind == "project" and self.project:
-            scope = self.project
-        else:
+            return self.keep_preferences([{"subject": subject, "content": content}], observed_at=self.started_at, trusted_time=self.trusted_time)
+        if kind != "project":
             return False
+        return self.keep_project(subject, content, self.started_at if self.trusted_time else None)
 
-        subject = subject.lower().strip()
-        content = content.strip()
-        identity = json.dumps([scope, subject, content], ensure_ascii=False)
+    def keep_project(self, subject: str, content: str, observed_at: str | None) -> bool | None:
+        if not self.project:
+            return False
+        subject, content = subject.lower().strip(), content.strip()
+        identity = json.dumps([self.project, subject, content], ensure_ascii=False)
         chunk_id = "fact-" + hashlib.sha256(identity.encode()).hexdigest()
-        self.store.supabase.table("rag_chunks").upsert({
-            "chunk_id": chunk_id, "memory_scope": scope, "source": subject, "text": content,
-            "embedding": self.store.embed(f"{subject}: {content}"),
-        }, on_conflict="chunk_id", ignore_duplicates=True).execute()
-        return True
+        rpc = self.store.supabase.rpc
+        for _ in range(3):
+            context = rpc("waku_forgetting_rules", {}).execute().data
+            rows = [{"content": value, "recorded_at": observed_at} for value in (subject, content)]
+            title, body = visible_messages(rows, context["rules"], self.client, self.model, for_extraction=True)
+            safe_body = body["content"].strip()
+            safe_title = title["content"].strip() or "project decision"
+            result = rpc("keep_waku_project_decision", {
+                "expected_revision": context["revision"], "fact_key": chunk_id, "project_key": self.project,
+                "subject": safe_title, "statement": safe_body or None, "source_time": observed_at,
+                "embedding": self.store.embed(f"{safe_title}: {safe_body}") if safe_body else None,
+            }).execute().data
+            if result != "retry":
+                return result == "saved"
+        return None
 
     def _match_preference(self, item: dict, candidates: list[dict], client) -> dict | None:
         data = {"subject": item["subject"], "statement": item["content"], "candidates": candidates}
@@ -102,7 +122,7 @@ class PersonalFacts:
         return {"matches": sorted(set(matches)), "same": same, "reply_default": default}
 
     def keep_preferences(self, facts: list[dict], source_row: int | None = None,
-                         observed_at: str | None = None, client=None, *, trusted_time=True) -> bool:
+                         observed_at: str | None = None, client=None, *, trusted_time=True) -> bool | None:
         if not facts:
             return True
         prepared = []
@@ -134,7 +154,7 @@ class PersonalFacts:
                     for record in records:
                         decision = self._match_preference(record, page["items"], client or self.client)
                         if decision is None:
-                            return False
+                            return None
                         record["matches"].extend(decision["matches"])
                         record["same"].extend(decision["same"])
                         record["reply_default"] |= decision["reply_default"]
@@ -150,7 +170,7 @@ class PersonalFacts:
             }).execute().data
             if status != "retry":
                 return status in ("applied", "replayed")
-        return False
+        return None
 
     def reply_defaults(self) -> list[str]:
         rows = (self.store.supabase.table("rag_chunks").select("source,text").eq("memory_scope", "personal")
@@ -168,8 +188,22 @@ class PersonalFacts:
             "query_embedding": self.store.embed(query, query=True),
             "project_scope": self.project, "match_count": top_k,
         }).execute().data
+        rows = rows or []
+        project_rows = [r for r in rows if self.project and r["memory_scope"] == self.project]
+        if self.forgotten and project_rows:
+            current = (self.store.supabase.table("rag_chunks").select("id,source,text,project_source_at")
+                       .eq("memory_scope", self.project).in_("id", [r["id"] for r in project_rows]).execute().data)
+            fields = [{"content": r[key], "recorded_at": r["project_source_at"]}
+                      for r in current for key in ("source", "text")]
+            safe = iter(self.visible(fields))
+            screened = {r["id"]: (next(safe)["content"].strip(), next(safe)["content"].strip()) for r in current}
+            for row in project_rows:
+                title, row["text"] = screened.get(row["id"], ("", ""))
+                row["source"] = title or "project decision"
         found = []
-        for row in rows or []:
+        for row in rows:
+            if not row["text"]:
+                continue
             scope = row["memory_scope"]
             if scope is None:
                 label = "legacy fact; project unknown"

@@ -32,9 +32,15 @@ class SupabaseFactStore:
         import openai
         from supabase import create_client
 
+        options = {}
+        if getattr(settings, "personal_memory", False):
+            from supabase import ClientOptions
+
+            options["options"] = ClientOptions(postgrest_client_timeout=5)
         self.supabase = create_client(
-            os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"]
+            os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_KEY"], **options
         )
+        self.destination = str(self.supabase.supabase_url).rstrip("/")
         self.ollama_model = os.getenv("WAKU_OLLAMA_EMBED_MODEL", "").strip()
         if self.ollama_model:
             self.client = openai.OpenAI(base_url="http://127.0.0.1:11434/v1", api_key="ollama")

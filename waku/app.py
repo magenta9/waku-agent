@@ -154,7 +154,7 @@ class Waku:
             self.mcp_bridge.close()
 
     def respond(self, user_message: str, observer: Observer | None = None,
-                source: str = "cli", stream: bool = False) -> LoopResult:
+                source: str = "cli", stream: bool = False, repository: Path | None = None) -> LoopResult:
         """One full turn: assemble working memory → run the loop → persist.
         `source` tags which gateway the message arrived through (cli / voice /
         telegram / dashboard), so the unified chat can show its origin.
@@ -200,7 +200,18 @@ class Waku:
             # graph decides quick vs full, and any failure anywhere falls open
             # to the plain loop below (same fail-open rule as the retrieval gate).
             result = None
-            if self.settings.graph_workflows:
+            if repository is not None:
+                from waku.tools import acp_tools
+                from waku.tools import repository as lookup
+
+                intent, handoff = lookup.classify(
+                    metered(self.client, "triage", notify), self.settings.small_model, user_message)
+                if intent == "CODE":
+                    result = LoopResult(reply=handoff)
+                else:
+                    tools = acp_tools(self.tools, repository if intent == "READ" else None)
+                    result = self._run_full_turn(user_message, notify, stream, tools=tools, rule=lookup.TURN_RULE)
+            elif self.settings.graph_workflows:
                 try:
                     result = self._respond_via_graph(user_message, notify, stream)
                 except Exception as exc:
@@ -434,11 +445,14 @@ class Waku:
             self.memory.update_meta(row_id, meta)
         self.tracer.event("receipt", result.receipt)
 
-    def _run_full_turn(self, user_message: str, notify, stream: bool) -> LoopResult:
+    def _run_full_turn(self, user_message: str, notify, stream: bool, *, tools=None, rule="") -> LoopResult:
         """The classic turn: assemble working memory, run THE loop. Extracted
         verbatim so the graph's full_agent node calls the SAME code as the
         flag-off default — loop-as-a-node can never drift from loop-as-default."""
+        tools = self.tools if tools is None else tools
         system = self.session.build_system(user_message, notify=notify)
+        if rule:
+            system += "\n" + rule
         # Working memory is a bounded window: only the last N turns (2 rows
         # each) enter the prompt, so context/cost/latency stay flat no matter
         # how long the conversation runs. Older turns live in state.db and
@@ -459,7 +473,7 @@ class Waku:
         # because that log is where an operator looks. Counting must never
         # cost a person their answer.
         try:
-            record = prefix.sizes(self.tools, self.session.stable_prefix, system, messages)
+            record = prefix.sizes(tools, self.session.stable_prefix, system, messages)
             self.tracer.event("prefix", record)
             if os.getenv("WAKU_HOSTED", "") == "1":
                 # The container sets up no logging, and its output is its log.
@@ -471,7 +485,7 @@ class Waku:
         # knows. The searches run here, before the model's first call, and
         # are shown as tool calls; a failed search is skipped, never fatal.
         known = brain.ReadFirst()
-        if self.brain_search is not None and brain.is_research(
+        if tools is self.tools and self.brain_search is not None and brain.is_research(
                 self.memory.skills.match(user_message)):
             known = brain.read_first(user_message, self.brain_search, self.brain_get)
             for call in known.calls:
@@ -484,7 +498,7 @@ class Waku:
                 model=self.settings.model,
                 system=system,
                 messages=messages,
-                tools=self.tools,
+                tools=tools,
                 max_iterations=self.settings.max_iterations,
                 max_tokens=self.settings.max_tokens,
                 observer=notify,

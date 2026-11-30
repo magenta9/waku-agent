@@ -17,10 +17,15 @@ class ProjectIdentityError(ValueError):
     """The repository cannot be identified safely for this conversation."""
 
 
+def git_environment() -> dict[str, str]:
+    """Let the thread directory select the checkout, index and namespace."""
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
 def _git(folder: Path, *args: str) -> str:
     try:
         result = subprocess.run(["git", "-C", str(folder), *args], capture_output=True,
-                                text=True, check=False, timeout=3)
+                                text=True, check=False, timeout=3, env=git_environment())
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return ""
     return result.stdout.strip() if result.returncode == 0 else ""

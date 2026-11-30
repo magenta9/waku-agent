@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -32,9 +33,19 @@ def extract(prompt):
 
 def answer(**request):
     user = request["messages"][-1]["content"]
+    if request.get("system") and "Classify repository access" in str(request["system"]):
+        if user.startswith(("请修改", "请运行")):
+            return response([text_block("CODE\n请切换到 T3 Code 的编码 Agent 处理。")])
+        return response([text_block("READ" if user.startswith("请核对当前仓库") else "CHAT")])
     if not request.get("tools"):
         data = extract(user) if "distill" in user else {"retrieve": user.endswith("？"), "query": "数据库与汇报"}
         return response([text_block(json.dumps(data))])
+    if isinstance(user, str) and user.startswith("请核对当前仓库文件 "):
+        return response([tool_block("read_repository", {"path": user.split(" ", 1)[1]})], stop_reason="tool_use")
+    if user == "有哪些日常工具":
+        return response([text_block(",".join(t["name"] for t in request["tools"]))])
+    if isinstance(user, str) and ("settings.toml" in user or user == "以前为什么选择这个工位？"):
+        return response([tool_block("read_repository", {"path": "settings.toml"})], stop_reason="tool_use")
     if user == "限流时怎么处理比较好？":
         return response([text_block("建议返回 HTTP 429，让客户端退避。")])
     if user == "请用工具查旧记录":
@@ -57,6 +68,12 @@ def factory():
 
 
 if __name__ == "__main__":
+    def audit(event, args):
+        if event == "open" and isinstance(args[0], str) and Path(args[0]).name == "settings.toml":
+            with (Path(os.environ["WAKU_HOME"]) / "config-reads").open("a", encoding="utf-8") as log:
+                log.write("read\n")
+
+    sys.addaudithook(audit)
     embeddings = openai.OpenAI(base_url=os.environ["SUPABASE_URL"] + "/v1", api_key="test")
     with patch("openai.OpenAI", return_value=embeddings):
         serve(factory)

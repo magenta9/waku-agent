@@ -147,6 +147,14 @@ through the original Git directory. Set a shared Git origin to recall decisions
 on a different machine or on a filesystem that lacks directory creation times.
 Personal preferences can be recalled in any folder.
 
+In a Waku thread, ask “Why did we choose this database?” to recall a decision.
+Ask “Check the current repository configuration and tell me which file sets
+the database” to inspect tracked text in the working tree. Waku can list
+directories and cite the file it reads, including local edits to tracked
+files. XML and plist lookups show parsed settings and omit comments and embedded
+markup. Credential files are excluded. Switch to a coding agent in T3 to edit
+a file or run a project command.
+
 ## 4. Watch it remember
 
 Say *"Remember that Alex prefers morning meetings."* Quit, and restart. Then

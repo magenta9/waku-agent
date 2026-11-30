@@ -85,7 +85,7 @@ class WakuAgent:
         if self.waku is None:
             self.waku = self.factory()
         self.waku.open_project_session(session_id, self.active[session_id])
-        return self.waku.respond(text, source="acp", observer=observe).reply
+        return self.waku.respond(text, source="acp", observer=observe, repository=self.active[session_id]).reply
 
     async def prompt(self, session_id, prompt, **kwargs):
         if session_id not in self.active:

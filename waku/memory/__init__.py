@@ -63,6 +63,7 @@ class Memory:
         # NotionEpisodeStore process-wide — its constructor hits the network,
         # so building one per Memory would re-query Notion on every poll).
         self.personal = None
+        self.transcripts = None
         self.conn = conn
         self.settings = settings
         self.client = client
@@ -87,7 +88,10 @@ class Memory:
         if self.settings.personal_memory and self.settings.semantic_store == "supabase":
             from waku.memory.project import thread_project
             from waku.memory.semantic.personal import PersonalFacts
+            from waku.memory.transcripts import ProjectTranscripts
 
+            if self.settings.transcript_archive and self.facts.ollama_model:
+                self.transcripts = ProjectTranscripts(self.facts)
             self.personal = PersonalFacts(self.facts, thread_project(self.conn, session_id, folder), session_id)
 
     @staticmethod
@@ -123,7 +127,7 @@ class Memory:
         return SqliteEpisodeStore(conn)
 
     # ---- retrieval (gated — see retrieval_gate.py for why)
-    def gated_retrieve(self, message: str, notify=None) -> str:
+    def gated_retrieve(self, message: str, notify=None, *, excerpts: list | None = None) -> str:
         # Spec 011 A2: with a notify, the gate's model call is counted too.
         client = metered(self.client, "gate", notify) if notify else self.client
         retrieve, query, reason = retrieval_gate.should_retrieve(
@@ -140,6 +144,9 @@ class Memory:
         facts, verdicts = slot_gate.select(message, facts)
         if notify and verdicts:
             notify("slot", {"verdicts": verdicts})
+        if excerpts is not None and self.personal and self.transcripts:
+            excerpts.extend(self.transcripts.missing_evidence(
+                client, self.settings.small_model, self.personal.project, message, facts))
         found = facts if self.personal else facts + self.episodes.search(query, top_k=3)
         return "\n".join(found)
 

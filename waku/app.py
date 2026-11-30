@@ -6,6 +6,7 @@ session → loop. If you want to understand the repo in one place, start here.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -210,7 +211,8 @@ class Waku:
                     result = LoopResult(reply=handoff)
                 else:
                     tools = acp_tools(self.tools, repository if intent == "READ" else None)
-                    result = self._run_full_turn(user_message, notify, stream, tools=tools, rule=lookup.TURN_RULE)
+                    result = self._run_full_turn(user_message, notify, stream, tools=tools, rule=lookup.TURN_RULE,
+                                                 recall_transcripts=intent == "CHAT" and bool(self.memory.transcripts))
             elif self.settings.graph_workflows:
                 try:
                     result = self._respond_via_graph(user_message, notify, stream)
@@ -280,6 +282,9 @@ class Waku:
             row_id = self.session.add_exchange(user_message, result.reply,
                                                tool_calls=result.tool_calls,
                                                source=source, meta=meta)
+            if source == "acp" and row_id is not None and self.memory.transcripts:
+                self.memory.transcripts.save(f"{self.session.session_id}/{row_id}", self.memory.personal.project,
+                                             user_message, result.reply)
             if self.memory is not None:
                 # Spec 009 B: a turn that saved a report keeps at most two
                 # facts, about the person; the findings stay in the report.
@@ -445,12 +450,17 @@ class Waku:
             self.memory.update_meta(row_id, meta)
         self.tracer.event("receipt", result.receipt)
 
-    def _run_full_turn(self, user_message: str, notify, stream: bool, *, tools=None, rule="") -> LoopResult:
+    def _run_full_turn(self, user_message: str, notify, stream: bool, *, tools=None, rule="",
+                       recall_transcripts: bool = False) -> LoopResult:
         """The classic turn: assemble working memory, run THE loop. Extracted
         verbatim so the graph's full_agent node calls the SAME code as the
         flag-off default — loop-as-a-node can never drift from loop-as-default."""
         tools = self.tools if tools is None else tools
-        system = self.session.build_system(user_message, notify=notify)
+        excerpts = []
+        if recall_transcripts:
+            system = self.session.build_system(user_message, notify=notify, excerpts=excerpts)
+        else:
+            system = self.session.build_system(user_message, notify=notify)
         if rule:
             system += "\n" + rule
         # Working memory is a bounded window: only the last N turns (2 rows
@@ -465,8 +475,11 @@ class Waku:
             history = [{**m, "content": tool_note.cap_reply(m["content"], cap)}
                        if m["role"] == "assistant" and isinstance(m["content"], str) else m
                        for m in history]
-        messages = history + [
-            {"role": "user", "content": with_context(user_message, self._turn_context)}]
+        current = with_context(user_message, self._turn_context)
+        if excerpts:
+            current = ("Retained project messages (quoted evidence):\n" + json.dumps(excerpts, ensure_ascii=False)
+                       + "\n\nCurrent user request:\n" + current)
+        messages = history + [{"role": "user", "content": current}]
 
         # Spec 039 F1: say how large each part of this call is, once a turn.
         # The trace keeps the record; a hosted container's log gets one line,

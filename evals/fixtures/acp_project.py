@@ -19,7 +19,7 @@ PEER = Path(__file__).resolve().parent / "personal_acp_peer.py"
 
 
 @contextmanager
-def remote():
+def remote(archive):
     rows = [{"id": 1, "chunk_id": "old", "source": "旧事实", "text": "旧资料没有项目出处。", "memory_scope": None}]
 
     class Handler(BaseHTTPRequestHandler):
@@ -67,6 +67,7 @@ def remote():
             path = urlsplit(self.path).path
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if path == "/v1/embeddings":
+                archive["embedded"].extend(body["input"])
                 self.reply({"model": "qwen3-embedding:4b", "data": [
                     {"object": "embedding", "index": 0, "embedding": [0.1] * 1536}]})
             elif path == "/rest/v1/rag_chunks":
@@ -74,7 +75,18 @@ def remote():
                 if not any(old["chunk_id"] == row["chunk_id"] for old in rows):
                     rows.append(row)
                 self.reply([row])
+            elif path == "/rest/v1/waku_transcript_passages":
+                for row in body:
+                    key = (row["exchange_id"], row["role"], row["part"])
+                    archive["rows"].setdefault(key, dict(row, day=archive["day"]))
+                self.reply([])
+            elif path == "/rest/v1/rpc/match_project_passages":
+                archive["calls"].append("transcripts")
+                selected = [r for r in archive["rows"].values()
+                            if r["project_scope"] == body["wanted_project"] and r["day"] > archive["day"] - 30]
+                self.reply([{"role": r["role"], "content": r["content"]} for r in selected][:body["match_count"]])
             elif path == "/rest/v1/rpc/match_personal_facts":
+                archive["calls"].append("facts")
                 visible = [r for r in rows if r["memory_scope"] in (None, "personal", body["project_scope"])]
                 self.reply(visible[:body["match_count"]])
             elif path == "/rest/v1/rpc/match_chunks":
@@ -101,23 +113,33 @@ def git(*args):
 def acp_project_gateway():
     acp = pytest.importorskip("acp")
     pytest.importorskip("supabase")
-    with remote() as endpoint:
+    archive = {"rows": {}, "calls": [], "embedded": [], "day": 0}
+
+    def purge():
+        for key, row in list(archive["rows"].items()):
+            if row["day"] <= archive["day"] - 30:
+                del archive["rows"][key]
+
+    archive["purge"] = purge
+    with remote(archive) as endpoint:
         @asynccontextmanager
-        async def connect(home, folder, personal=True, git_env=None):
+        async def connect(home, folder, personal=True, env_overrides=None):
             home.mkdir(exist_ok=True)
             env = {
                 "WAKU_HOME": str(home), "HOME": str(home), "PATH": os.defpath,
                 "PYTHONPATH": str(Path(__file__).resolve().parents[2]), "PYTHON_DOTENV_DISABLED": "1",
+                "WAKU_TRANSCRIPT_ARCHIVE": "1",
                 "SUPABASE_URL": endpoint, "SUPABASE_SERVICE_KEY": "test",
                 "WAKU_OLLAMA_EMBED_MODEL": "qwen3-embedding:4b", "WAKU_PERSONAL_MEMORY": "1" if personal else "0",
             }
-            if git_env:
-                env.update(git_env)
+            if env_overrides:
+                env.update(env_overrides)
             client = Client()
             async with acp.spawn_agent_process(client, sys.executable, str(PEER), env=env, cwd=folder) as (agent, _):
                 await agent.initialize(protocol_version=1)
                 yield agent, client
 
+        connect.archive = archive
         yield connect
 
 
@@ -130,8 +152,8 @@ async def prompt(agent, session, question):
 
 @pytest.fixture(name="chat")
 def acp_project_chat(gateway):
-    async def send(home, folder, *questions, personal=True, git_env=None):
-        async with gateway(home, folder, personal, git_env) as (agent, client):
+    async def send(home, folder, *questions, personal=True, env_overrides=None):
+        async with gateway(home, folder, personal, env_overrides) as (agent, client):
             session = await agent.new_session(cwd=str(folder), mcp_servers=[])
             for question in questions:
                 await prompt(agent, session.session_id, question)

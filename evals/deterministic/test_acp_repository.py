@@ -107,7 +107,7 @@ def test_acp_uses_thread_checkout_with_inherited_git_overrides(tmp_path, chat):
                  "GIT_INDEX_FILE": str(other / ".git/index"), "GIT_WORK_TREE": str(other),
                  "GIT_NAMESPACE": "another"}
     home = tmp_path / "home"
-    answer = asyncio.run(chat(home, repo, "请核对当前仓库文件 settings.toml", git_env=overrides))
+    answer = asyncio.run(chat(home, repo, "请核对当前仓库文件 settings.toml", env_overrides=overrides))
     assert 'station = "current"' in answer and 'station = "other"' not in answer
     with sqlite3.connect(home / "state.db") as conn:
         scopes = conn.execute("SELECT DISTINCT memory_scope FROM chat_log").fetchall()

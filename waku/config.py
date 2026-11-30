@@ -259,6 +259,7 @@ class Settings:
     # 'sqlite' (default, zero setup) or 'supabase' (pgvector upgrade path — see launch-rag).
     semantic_store: str = field(default_factory=lambda: os.getenv("WAKU_SEMANTIC_STORE", "sqlite"))
     personal_memory: bool = field(default_factory=lambda: os.getenv("WAKU_PERSONAL_MEMORY", "") in ("1", "true", "yes"))
+    transcript_archive: bool = field(default_factory=lambda: os.getenv("WAKU_TRANSCRIPT_ARCHIVE", "") in ("1", "true", "yes"))
     # 'sqlite' (default, zero setup) or 'notion' (episodes live in a Notion database).
     episodic_store: str = field(default_factory=lambda: os.getenv("WAKU_EPISODIC_STORE", "sqlite"))
 

@@ -37,9 +37,17 @@ def answer(**request):
         if user.startswith(("请修改", "请运行")):
             return response([text_block("CODE\n请切换到 T3 Code 的编码 Agent 处理。")])
         return response([text_block("READ" if user.startswith("请核对当前仓库") else "CHAT")])
+    if "retained project conversation" in str(request.get("system", "")) and not request.get("tools"):
+        if "只列名字" in user:
+            return response([text_block("The available facts are inconclusive.")])
+        return response([text_block("SEARCH" if "工位名的三个备选" in user else "ENOUGH")])
     if not request.get("tools"):
         data = extract(user) if "distill" in user else {"retrieve": user.endswith("？"), "query": "数据库与汇报"}
         return response([text_block(json.dumps(data))])
+    if isinstance(user, str) and user.startswith("工位名暂定"):
+        return response([text_block("我的第三个建议是春霭。")])
+    if isinstance(user, str) and "Retained project messages" in user:
+        return response([text_block(user)])
     if isinstance(user, str) and user.startswith("请核对当前仓库文件 "):
         return response([tool_block("read_repository", {"path": user.split(" ", 1)[1]})], stop_reason="tool_use")
     if user == "有哪些日常工具":

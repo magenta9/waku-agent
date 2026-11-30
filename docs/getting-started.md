@@ -130,8 +130,9 @@ send your message. Returning to a thread restores its own recent conversation.
 Use a dedicated Supabase project for personal memory. On a new project, run
 [`init_personal_memory.sql`](../sql/init_personal_memory.sql) in the SQL editor.
 Next, run [`scope_personal_facts.sql`](../sql/scope_personal_facts.sql). An
-existing private Waku database needs only the second script. It preserves
-older facts and labels their repository as unknown.
+existing private Waku database can start with the second script. It preserves
+older facts and labels their repository as unknown. Then run
+[`project_transcripts.sql`](../sql/project_transcripts.sql) to enable conversation recall.
 
 On each Mac, set `WAKU_SEMANTIC_STORE=supabase`, `WAKU_PERSONAL_MEMORY=1`,
 `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` in Waku's home configuration.
@@ -146,6 +147,16 @@ Without an origin, reinstalling Waku on the same machine preserves access
 through the original Git directory. Set a shared Git origin to recall decisions
 on a different machine or on a filesystem that lacks directory creation times.
 Personal preferences can be recalled in any folder.
+
+To retain source messages, configure the local Ollama embedding model and set
+`WAKU_TRANSCRIPT_ARCHIVE=1` after running the transcript migration. With both
+settings enabled, Waku embeds both sides of each ACP exchange on your Mac
+and saves the passages to your private Supabase project. When the saved facts leave a question open,
+Waku searches the past 30 days of messages from the same repository. For
+example, ask which names you considered before choosing one. Expired passages
+drop out of searches immediately. A database job deletes them every 15 minutes,
+even while your Mac is off. Long-term facts and local chat history keep their
+own lifetimes.
 
 In a Waku thread, ask “Why did we choose this database?” to recall a decision.
 Ask “Check the current repository configuration and tell me which file sets

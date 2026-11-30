@@ -38,7 +38,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime
 
 import anthropic
 
@@ -162,7 +162,7 @@ def _paused(rows) -> bool:
     return False
 
 
-def _distill(client, small_model: str, prompt: str) -> dict | None:
+def distill(client, small_model: str, prompt: str) -> dict | None:
     try:
         response = client.messages.create(
             model=small_model,
@@ -194,7 +194,7 @@ def _acknowledge(conn, rows) -> None:
 def _keep_personal(conn, client, model, personal) -> list[dict]:
     binding = (personal.session_id, personal.scope)
     rows = conn.execute(
-        "SELECT id, role, content FROM chat_log WHERE session_id = ? AND memory_scope = ? "
+        "SELECT id, role, content, created_at FROM chat_log WHERE session_id = ? AND memory_scope = ? "
         "AND consolidated = 0 ORDER BY id LIMIT 16", binding,
     ).fetchall()
     if not rows:
@@ -212,7 +212,8 @@ def _keep_personal(conn, client, model, personal) -> list[dict]:
     for m in context:
         m["content"] = m["content"][-2000:]
     # The last reply cannot have been confirmed yet. A prior recommendation can.
-    pending = [message(r) for r in rows if r["role"] == "user" or r["id"] < rows[-1]["id"]]
+    pending = [{**message(r), "message_id": r["id"]} for r in rows if r["role"] == "user" or r["id"] < rows[-1]["id"]]
+    users = {r["id"]: r["created_at"] for r in rows if r["role"] == "user"}
     prompt = (
         "You distill only decisions or preferences the USER states or confirms in new_messages. "
         "Use earlier_context only to resolve references, including a new user confirmation of "
@@ -220,11 +221,13 @@ def _keep_personal(conn, client, model, personal) -> list[dict]:
         "Never extract an assistant claim or an earlier fact merely because it appears. "
         "Questions, chit-chat, searches and the assistant's operating state supply no new facts. "
         "Use scope project for repository decisions and personal for cross-project preferences. "
+        "For each personal preference give source_id equal to the new user message_id that states it. "
+        "For a correction keep only the new value, without negating or restating the former one. "
         "Write in the user's language. Return only JSON of the form "
-        '{"facts":[{"scope":"project","subject":"...","content":"..."}]}; use an empty list if none.\n'
+        '{"facts":[{"scope":"personal","source_id":1,"subject":"...","content":"..."}]}; use an empty list if none.\n'
         + json.dumps({"earlier_context": context, "new_messages": pending}, ensure_ascii=False)
     )
-    data = _distill(client, model, prompt)
+    data = distill(client, model, prompt)
     facts = data.get("facts") if data else None
     if not isinstance(facts, list) or any(
         not isinstance(f, dict) or f.get("scope") not in ("personal", "project")
@@ -232,11 +235,24 @@ def _keep_personal(conn, client, model, personal) -> list[dict]:
     ):
         return []
     kept = []
+    by_source = {}
     for fact in slot_gate.keep(facts):
-        if personal.keep(fact["subject"], fact["content"], fact["scope"]):
-            kept.append({"subject": fact["subject"], "content": fact["content"],
-                         "project": personal.project if fact["scope"] == "project" else None,
-                         "memory_id": None, "sent": None})
+        if fact["scope"] == "personal":
+            source = fact.get("source_id", next(iter(users)) if len(users) == 1 else None)
+            if type(source) is not int or source not in users:
+                return []
+            by_source.setdefault(source, []).append(fact)
+        elif not personal.keep(fact["subject"], fact["content"], fact["scope"]):
+            continue
+        kept.append({"subject": fact["subject"], "content": fact["content"],
+                     "project": personal.project if fact["scope"] == "project" else None,
+                     "memory_id": None, "sent": None})
+    for source in sorted(by_source):
+        observed = datetime.fromisoformat(users[source])
+        if observed.tzinfo is None:
+            observed = observed.replace(tzinfo=UTC)
+        if not personal.keep_preferences(by_source[source], source, observed.isoformat(), client):
+            return []
     _acknowledge(conn, rows)
     return kept
 
@@ -317,7 +333,7 @@ def kept_if_due(
         prompt += REPORT_RULE.format(cap=REPORT_TURN_MAX_FACTS, report=report)
     if recalled:
         prompt += RECALL_RULE.format(recalled=recalled[:RECALL_PROMPT_CHARS])
-    distilled = _distill(client, small_model, prompt)
+    distilled = distill(client, small_model, prompt)
     if distilled is None:
         return []
 

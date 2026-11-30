@@ -492,6 +492,11 @@ class Waku:
         if excerpts:
             current = ("Retained project messages (quoted evidence):\n" + json.dumps(excerpts, ensure_ascii=False)
                        + "\n\nCurrent user request:\n" + current)
+        if self.memory and self.memory.personal:
+            defaults = self.memory.personal.reply_defaults()
+            if defaults:
+                current += ("\n\nSaved reply defaults for this request (apply when relevant unless I explicitly say otherwise):\n"
+                            + json.dumps(defaults, ensure_ascii=False))
         messages = history + [{"role": "user", "content": current}]
 
         # Spec 039 F1: say how large each part of this call is, once a turn.

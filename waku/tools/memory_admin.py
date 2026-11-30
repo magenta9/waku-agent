@@ -80,7 +80,7 @@ def make_manage_memory_tool(memory) -> Tool:
                 "id": {"type": ["integer", "string"],
                        "description": "row id (from a prior search); a number for sqlite, a page id string when the notion backend is active"},
                 "query": {"type": "string", "description": "keywords for search"},
-                "content": {"type": "string", "description": "new text for update"},
+                "content": {"type": "string", "description": "new text for update; for a corrected preference, state only the current value"},
                 "subject": {"type": "string", "description": "optional new subject for a fact update"},
             },
             "required": ["action"],

@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -22,6 +23,38 @@ PEER = Path(__file__).resolve().parent / "personal_acp_peer.py"
 @contextmanager
 def remote(archive):
     rows = [{"id": 1, "chunk_id": "old", "source": "旧事实", "text": "旧资料没有项目出处。", "memory_scope": None}]
+
+    preferences = {"revision": 0, "progress": {}, "history": []}
+
+    def apply_preferences(params):
+        session, source = params["source_session"], params["source_row"]
+        if source is not None and source <= preferences["progress"].get(session, 0):
+            return "replayed"
+        if params["expected_revision"] != preferences["revision"]:
+            return "retry"
+        for record in params["records"]:
+            matches = sorted((r for r in rows if r["id"] in record["matches"]),
+                             key=lambda r: (r.get("since", ""), -r["id"]), reverse=True)
+            target = matches[0] if matches else None
+            observed = params["observed_at"] or datetime.now(UTC).isoformat()
+            if target is None:
+                if not any(r["chunk_id"] == record["chunk_id"] for r in rows):
+                    rows.append({"id": max((r["id"] for r in rows), default=0) + 1, "source": record["subject"], "text": record["content"],
+                                 "memory_scope": "personal", "chunk_id": record["chunk_id"], "since": observed,
+                                 "reply_default": record["reply_default"]})
+            elif observed > target.get("since", ""):
+                for old in matches:
+                    if old["id"] not in record["same"]:
+                        preferences["history"].append({"fact_id": target["id"], "subject": old["source"],
+                                                       "content": old["text"], "replaced_at": observed})
+                rows[:] = [r for r in rows if r not in matches[1:]]
+                if target["id"] not in record["same"]:
+                    target.update(text=record["content"], source=record["subject"])
+                target.update(since=observed, reply_default=record["reply_default"])
+            preferences["revision"] += 1
+        if source is not None:
+            preferences["progress"][session] = source
+        return "applied"
 
     def retention(params):
         action = params["operation"]
@@ -75,8 +108,10 @@ def remote(archive):
                 assert scopes
                 result = [r for r in result if r["memory_scope"] is None or r["memory_scope"] in scopes[1].split(",")]
             if "memory_scope" in params:
-                scopes = params["memory_scope"][0].removeprefix("in.(").removesuffix(")").split(",")
+                scopes = params["memory_scope"][0].removeprefix("eq.").removeprefix("in.(").removesuffix(")").split(",")
                 result = [r for r in result if r["memory_scope"] in scopes]
+            if "reply_default" in params:
+                result = [r for r in result if r.get("reply_default")]
             return result
 
         def do_GET(self):
@@ -86,11 +121,20 @@ def remote(archive):
             updated = self.selected()
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             for row in updated:
+                if row["memory_scope"] == "personal" and body.get("text", row["text"]) != row["text"]:
+                    row["since"] = datetime.now(UTC).isoformat()
+                    preferences["history"].append({"fact_id": row["id"], "subject": row["source"], "content": row["text"],
+                                                   "replaced_at": row["since"]})
+                    preferences["revision"] += 1
                 row.update(body)
             self.reply(updated)
 
         def do_DELETE(self):
             deleted = self.selected()
+            ids = {r["id"] for r in deleted if r["memory_scope"] == "personal"}
+            if ids:
+                preferences["revision"] += 1
+                preferences["history"] = [r for r in preferences["history"] if r["fact_id"] not in ids]
             rows[:] = [r for r in rows if r not in deleted]
             self.reply(deleted)
 
@@ -102,7 +146,7 @@ def remote(archive):
                 self.reply({"model": "qwen3-embedding:4b", "data": [
                     {"object": "embedding", "index": 0, "embedding": [0.1] * 1536}]})
             elif path == "/rest/v1/rag_chunks":
-                row = dict(body, id=len(rows) + 1)
+                row = dict(body, id=max((r["id"] for r in rows), default=0) + 1)
                 if not any(old["chunk_id"] == row["chunk_id"] for old in rows):
                     rows.append(row)
                 self.reply([row])
@@ -111,6 +155,14 @@ def remote(archive):
                     key = (row["exchange_id"], row["role"], row["part"])
                     archive["rows"].setdefault(key, dict(row, day=archive["day"]))
                 self.reply([])
+            elif path == "/rest/v1/rpc/preference_candidates":
+                page = sorted((r for r in rows if r["memory_scope"] == "personal" and r["id"] > body["after_id"]),
+                              key=lambda r: r["id"])[:16]
+                self.reply({"revision": preferences["revision"], "items": page, "next": page[-1]["id"] if len(page) == 16 else None})
+            elif path == "/rest/v1/rpc/apply_waku_preferences":
+                self.reply(apply_preferences(body))
+            elif path == "/rest/v1/rpc/match_former_preferences":
+                self.reply(preferences["history"])
             elif path == "/rest/v1/rpc/configure_transcript_retention":
                 self.reply(retention(body))
             elif path == "/rest/v1/rpc/match_project_passages":

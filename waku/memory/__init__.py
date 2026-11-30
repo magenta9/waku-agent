@@ -92,7 +92,8 @@ class Memory:
 
             if self.settings.transcript_archive and self.facts.ollama_model:
                 self.transcripts = ProjectTranscripts(self.facts)
-            self.personal = PersonalFacts(self.facts, thread_project(self.conn, session_id, folder), session_id)
+            self.personal = PersonalFacts(self.facts, thread_project(self.conn, session_id, folder), session_id,
+                                          self.client, self.settings.small_model)
 
     @staticmethod
     def _make_fact_store(conn, settings):
@@ -130,9 +131,11 @@ class Memory:
     def gated_retrieve(self, message: str, notify=None, *, excerpts: list | None = None) -> str:
         # Spec 011 A2: with a notify, the gate's model call is counted too.
         client = metered(self.client, "gate", notify) if notify else self.client
-        retrieve, query, reason = retrieval_gate.should_retrieve(
-            client, self.settings.small_model, message
-        )
+        if self.personal:
+            retrieve, query, reason, past = retrieval_gate.decide(client, self.settings.small_model, message, personal=True)
+        else:
+            retrieve, query, reason = retrieval_gate.should_retrieve(client, self.settings.small_model, message)
+            past = False
         if notify:
             notify("gate", {"decision": "retrieve" if retrieve else "skip", "reason": reason})
         if not retrieve:
@@ -141,6 +144,9 @@ class Memory:
         # Spec 005: Jev keeps only the facts that change the answer. Off by
         # default, and it fails open, so without WAKU_SLOT_GATE=jev this is
         # every fact, as before.
+        if past:
+            history = self.personal.former_preferences(query, self.settings.retrieval_top_k)
+            facts.extend(history or ["No recorded former value. Explain when the available evidence is insufficient."])
         facts, verdicts = slot_gate.select(message, facts)
         if notify and verdicts:
             notify("slot", {"verdicts": verdicts})
@@ -161,16 +167,19 @@ class Memory:
         """Store one exchange and return the assistant row's id, which
         `update_meta` takes once the turn's receipt is built."""
         import json as _json
+        from datetime import UTC, datetime
+
         scope = self.personal.scope if self.personal else None
+        recorded = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f" if scope else "%Y-%m-%d %H:%M:%S")
         self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, memory_scope) VALUES ('user', ?, ?, ?, ?)",
-            (user_message, session_id, source, scope),
+            "INSERT INTO chat_log (role, content, session_id, source, memory_scope, created_at) VALUES ('user', ?, ?, ?, ?, ?)",
+            (user_message, session_id, source, scope, recorded),
         )
         # meta (gate/latency/iterations/tools) rides on the assistant row so a
         # reopened thread can render the full turn card, not just the text.
         row = self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope) VALUES ('assistant', ?, ?, ?, ?, ?)",
-            (reply, session_id, source, _json.dumps(meta) if meta else None, scope),
+            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope, created_at) VALUES ('assistant', ?, ?, ?, ?, ?, ?)",
+            (reply, session_id, source, _json.dumps(meta) if meta else None, scope, recorded),
         )
         self.conn.commit()
         return row.lastrowid

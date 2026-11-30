@@ -19,12 +19,18 @@ def extract(prompt):
     facts = []
     if "蓝莓部署" in stated and "选择数据库" in stated:
         facts.append({"subject": "数据库", "content": "选择 Supabase 因为蓝莓部署需要换机恢复。", "scope": "project"})
+    if "默认使用英文" in stated or "默认使用中文" in stated:
+        language = "中文" if "默认使用中文" in stated else "英文"
+        source = next(m["message_id"] for m in transcript["new_messages"]
+                      if m["role"] == "user" and f"默认使用{language}" in m["content"])
+        facts.append({"subject": "回复语言", "content": f"默认用{language}回复。", "scope": "personal", "source_id": source})
     if "喜欢先看结论" in stated:
         facts.append({"subject": "汇报", "content": "喜欢先看结论。", "scope": "personal"})
     if "九月蓝茶" in stated:
         fact = {"subject": "茶", "content": "九月蓝茶"}
         if "再试一次" in stated:
             fact["scope"] = "personal"
+            fact["source_id"] = next(m["message_id"] for m in transcript["new_messages"] if "九月蓝茶" in m["content"])
         facts.append(fact)
     if "好，就按推荐方案做" in stated and any("HTTP 429" in m["content"] for m in transcript["earlier_context"]):
         facts.append({"subject": "API", "content": "限流时返回 HTTP 429，让客户端退避。", "scope": "project"})
@@ -41,9 +47,20 @@ def answer(**request):
         if "只列名字" in user:
             return response([text_block("The available facts are inconclusive.")])
         return response([text_block("SEARCH" if "工位名的三个备选" in user else "ENOUGH")])
+    if isinstance(user, str) and user.startswith("Match one personal preference"):
+        data = json.loads(user.split("\n", 1)[1])
+        matches = [c for c in data["candidates"] if c["source"] == data["subject"]]
+        decision = {"same": [c["id"] for c in matches if c["text"] == data["statement"]],
+                    "changed": [c["id"] for c in matches if c["text"] != data["statement"]],
+                    "reply_default": data["subject"] in ("回复语言", "汇报")}
+        return response([text_block(json.dumps(decision))])
     if not request.get("tools"):
-        data = extract(user) if "distill" in user else {"retrieve": user.endswith("？"), "query": "数据库与汇报"}
+        data = extract(user) if "distill" in user else {"retrieve": user.endswith("？"), "query": "数据库与汇报",
+                                                        "former_preferences": "我以前的默认回复语言" in user}
         return response([text_block(json.dumps(data))])
+    defaults = ""
+    if isinstance(user, str):
+        user, _, defaults = user.partition("\n\nSaved reply defaults for this request")
     if isinstance(user, str) and user.startswith("工位名暂定"):
         return response([text_block("我的第三个建议是春霭。")])
     if isinstance(user, str) and "Retained project messages" in user:
@@ -71,6 +88,8 @@ def answer(**request):
     system = request["system"]
     if not isinstance(system, str):
         system = "\n".join(block["text"] for block in system)
+    if user == "Suggest a simple dinner.":
+        return response([text_block("番茄炒蛋。" if "[current reply default: 回复语言] 默认用中文回复" in defaults else "Try an omelet.")])
     return response([text_block(system.partition("Relevant memory:\n")[2] or "没有记忆")])
 
 

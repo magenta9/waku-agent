@@ -36,6 +36,8 @@ def make_tool(conn: sqlite3.Connection, memory=None, *, scoped: bool = False) ->
         if scoped:
             if memory.personal.keep(subject, content, scope):
                 return f"Saved in your {scope} memory in Supabase."
+            if scope == "personal":
+                return "The preference has not been saved. Its current setting could not be verified."
             return "A project decision needs a repository. Personal preferences can be saved in any folder."
         subject = subject.lower().strip()
         # Read at call time: app.py sets `memory.remember` after the tool

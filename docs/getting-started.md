@@ -132,7 +132,8 @@ Use a dedicated Supabase project for personal memory. On a new project, run
 Next, run [`scope_personal_facts.sql`](../sql/scope_personal_facts.sql). An
 existing private Waku database can start with the second script. It preserves
 older facts and labels their repository as unknown. Then run
-[`project_transcripts.sql`](../sql/project_transcripts.sql) to enable conversation recall.
+[`project_transcripts.sql`](../sql/project_transcripts.sql) to enable conversation recall, followed by
+[`transcript_retention.sql`](../sql/transcript_retention.sql) to configure its retention period.
 
 On each Mac, set `WAKU_SEMANTIC_STORE=supabase`, `WAKU_PERSONAL_MEMORY=1`,
 `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` in Waku's home configuration.
@@ -152,11 +153,23 @@ To retain source messages, configure the local Ollama embedding model and set
 `WAKU_TRANSCRIPT_ARCHIVE=1` after running the transcript migration. With both
 settings enabled, Waku embeds both sides of each ACP exchange on your Mac
 and saves the passages to your private Supabase project. When the saved facts leave a question open,
-Waku searches the past 30 days of messages from the same repository. For
+Waku searches retained messages from the same repository. The default is 30 days. For
 example, ask which names you considered before choosing one. Expired passages
 drop out of searches immediately. A database job deletes them every 15 minutes,
 even while your Mac is off. Long-term facts and local chat history keep their
 own lifetimes.
+
+Ask Waku to keep remote conversations for seven days, or send `/retention 7`
+in the T3 chat. From a terminal, use `waku config retention 7`. Both change
+one policy for all projects in your private archive. The config command and T3
+use the same personal home. To use a custom or older installation, export
+`WAKU_HOME` with its absolute path before starting both. Put the Supabase
+settings in that home's `.env`. Shortening the period
+first shows the current policy and the number of user messages and replies
+that would be removed. Copy the confirmation or cancellation command from
+that preview. If the count changes before confirmation, Waku shows the new
+count for approval. Extending the period takes effect immediately. Use
+`/retention` or `waku config retention` to see the active period.
 
 In a Waku thread, ask “Why did we choose this database?” to recall a decision.
 Ask “Check the current repository configuration and tell me which file sets

@@ -1,13 +1,13 @@
 """Tools that let the agent manage its OWN memory — so it feels like a personal
 assistant that learns, not a black box. Three tools:
 
-  manage_memory  — search / update / delete facts and episodes (the CRUD)
+  manage_memory  — manage facts, episodes and the personal transcript retention policy
   update_soul    — append a durable behaviour rule to SOUL.md (its persona)
   create_skill   — write a new SKILL.md, so the agent builds its own procedures
 
-Everything writes to the same local files the dashboard shows; nothing leaves
-the machine. update_soul is append-only (the agent can't delete its own honesty
-rules); a human does full rewrites in the dashboard.
+Facts use the configured memory store. Personal transcript retention lives in
+the dedicated Supabase project. Skills and SOUL.md stay on this machine.
+update_soul appends rules. A human can replace them in the dashboard.
 """
 
 from __future__ import annotations
@@ -26,8 +26,12 @@ def make_manage_memory_tool(memory) -> Tool:
     episodes = memory.episodes
 
     def manage_memory(action: str, kind: str = "fact", id: int = 0,
-                      query: str = "", content: str = "", subject: str = "") -> str:
+                      query: str = "", content: str = "", subject: str = "", days: int | None = None) -> str:
         personal = getattr(memory, "personal", None)
+        if action == "retention" and getattr(memory, "transcripts", None):
+            from waku.ops.retention import configure
+
+            return configure(memory.transcripts.store.supabase, [] if days is None else [str(days)], "/retention")
         if personal and kind == "episode":
             return "No project-scoped episodes are available in this conversation."
         facts = personal or memory.facts
@@ -61,7 +65,7 @@ def make_manage_memory_tool(memory) -> Tool:
             return f"Deleted fact #{id}." if facts.delete(int(id)) else f"No fact with id {id}."
         return "action must be one of: search, update, delete"
 
-    return Tool(
+    tool = Tool(
         name="manage_memory",
         description=(
             "Search, correct, or delete the user's long-term memory (facts and episodes). "
@@ -83,6 +87,15 @@ def make_manage_memory_tool(memory) -> Tool:
         },
         fn=manage_memory,
     )
+    if getattr(memory, "transcripts", None):
+        tool.description += (" For EVERY explicit request to change remote transcript retention, call retention with the "
+                             "requested days this turn, even when the user repeats a cancelled request. Omit days to "
+                             "read the active policy. Reply in the user's language with the fresh count across all "
+                             "projects and both commands from this preview.")
+        properties = tool.input_schema["properties"]
+        properties["action"]["enum"].append("retention")
+        properties["days"] = {"type": "integer", "minimum": 1, "description": "requested retention in days"}
+    return tool
 
 
 def make_update_soul_tool(settings) -> Tool:

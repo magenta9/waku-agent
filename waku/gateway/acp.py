@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
@@ -153,12 +152,9 @@ def serve(factory):
 def main():
     if acp is None:
         raise SystemExit("Install the ACP gateway with pip install 'waku-agent[acp]'.")
-    # T3 launches the provider inside the repository. Load personal credentials
-    # from Waku's own home instead of inheriting that repository's dotenv file.
-    home = Path(os.environ.get("WAKU_HOME") or Path.home() / ".waku").expanduser().resolve()
-    home.mkdir(parents=True, exist_ok=True)
-    os.environ["WAKU_HOME"] = str(home)
-    os.chdir(home)
+    from waku.startup import enter_personal_home
+
+    enter_personal_home()
     from waku.app import Waku
 
     serve(Waku)

@@ -19,6 +19,7 @@ from waku.loop.agent import LoopResult, Observer, run_loop
 from waku.loop.models import PLATFORM, get_client
 from waku.memory import brain, reports, tool_note
 from waku.ops import receipt as receipts
+from waku.ops import retention
 from waku.ops.tracing import Tracer, compose, metered
 from waku.plugins import store as plugin_store
 from waku.plugins.hooks import HookRunner
@@ -129,12 +130,14 @@ class Waku:
         self._stop_threads: list[threading.Thread] = []      # every one not yet joined
 
     def open_project_session(self, session_id: str, folder: Path) -> None:
-        from waku.tools import notes
+        from waku.tools import memory_admin, notes
 
         already_scoped = self.memory.personal is not None
         self.memory.open_project(folder, session_id)
         if self.memory.personal and not already_scoped:
             self.tools.register(notes.make_tool(self.conn, self.memory, scoped=True))
+            if self.memory.transcripts:
+                self.tools.register(memory_admin.make_manage_memory_tool(self.memory))
         if self.session.session_id != session_id:
             self.session.switch(session_id)
 
@@ -201,7 +204,17 @@ class Waku:
             # graph decides quick vs full, and any failure anywhere falls open
             # to the plain loop below (same fail-open rule as the retrieval gate).
             result = None
-            if repository is not None:
+            if repository is not None and user_message.split(maxsplit=1)[:1] == ["/retention"]:
+                archive = self.memory.transcripts
+                if archive:
+                    try:
+                        reply = retention.configure(archive.store.supabase, user_message.split()[1:], "/retention")
+                    except ValueError as error:
+                        reply = str(error)
+                else:
+                    reply = "Enable the personal transcript archive to configure retention in this chat."
+                result = LoopResult(reply=reply)
+            elif repository is not None:
                 from waku.tools import acp_tools
                 from waku.tools import repository as lookup
 
@@ -535,12 +548,21 @@ class Waku:
         # a tool, and a model can write one itself in place of a call. On
         # 2026-11-17 a reply said a comment waited for approval, and no call
         # had been made. The model is told so and the loop runs once more.
+        retry = ""
         if tool_note.imitated(result.reply, result.tool_calls):
             notify("imitated_note", {"tools": tool_note.claimed(result.reply)})
-            messages.append({"role": "user", "content": tool_note.NO_CALL_WAS_MADE})
+            retry = tool_note.NO_CALL_WAS_MADE
+        elif recall_transcripts and retention.unissued_command(result.reply, result.tool_calls):
+            retry = ("The confirmation command in that reply was not issued this turn. "
+                     "Obtain a fresh retention preview with manage_memory for the requested period "
+                     "if the user asked for a change. For a historical question, omit executable commands.")
+        if retry:
+            messages.append({"role": "user", "content": retry})
             first, result = result, loop()
             result.tool_calls = first.tool_calls + result.tool_calls
             result.iterations += first.iterations
+            if recall_transcripts and retention.unissued_command(result.reply, result.tool_calls):
+                result.reply = "For a current count and confirmation command, send /retention followed by the number of days."
         # Only Waku writes the note, and only into history: the reply a person
         # reads never carries one.
         if tool_note.PREFIX in result.reply:

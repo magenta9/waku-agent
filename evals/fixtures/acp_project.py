@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 import pytest
 
@@ -21,6 +22,36 @@ PEER = Path(__file__).resolve().parent / "personal_acp_peer.py"
 @contextmanager
 def remote(archive):
     rows = [{"id": 1, "chunk_id": "old", "source": "旧事实", "text": "旧资料没有项目出处。", "memory_scope": None}]
+
+    def retention(params):
+        action = params["operation"]
+        days = archive["days"]
+        state = {"days": days, "state": "active"}
+        pending = archive.get("pending")
+        if action == "status":
+            return state
+        if action in ("confirm", "cancel"):
+            if not pending or pending["ticket"] != params["ticket"]:
+                return dict(state, state="stale")
+            if action == "cancel":
+                archive.pop("pending")
+                return dict(state, state="cancelled")
+            target = pending["requested"]
+        else:
+            target = params["requested_days"]
+        if days == target:
+            return state
+        expired = [k for k, r in archive["rows"].items() if r["day"] <= archive["day"] - min(target, days)]
+        count = len({k[:2] for k in expired})
+        if target < days and (action == "set" or pending["messages"] != count):
+            if not pending or (pending["requested"], pending["messages"]) != (target, count):
+                archive["pending"] = dict(state, state="preview", requested=target, messages=count, ticket=str(uuid4()))
+            return archive["pending"]
+        for key in expired:
+            del archive["rows"][key]
+        archive["days"] = target
+        archive.pop("pending", None)
+        return {"state": "applied", "days": target}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -80,10 +111,12 @@ def remote(archive):
                     key = (row["exchange_id"], row["role"], row["part"])
                     archive["rows"].setdefault(key, dict(row, day=archive["day"]))
                 self.reply([])
+            elif path == "/rest/v1/rpc/configure_transcript_retention":
+                self.reply(retention(body))
             elif path == "/rest/v1/rpc/match_project_passages":
                 archive["calls"].append("transcripts")
                 selected = [r for r in archive["rows"].values()
-                            if r["project_scope"] == body["wanted_project"] and r["day"] > archive["day"] - 30]
+                            if r["project_scope"] == body["wanted_project"] and r["day"] > archive["day"] - archive["days"]]
                 self.reply([{"role": r["role"], "content": r["content"]} for r in selected][:body["match_count"]])
             elif path == "/rest/v1/rpc/match_personal_facts":
                 archive["calls"].append("facts")
@@ -113,11 +146,11 @@ def git(*args):
 def acp_project_gateway():
     acp = pytest.importorskip("acp")
     pytest.importorskip("supabase")
-    archive = {"rows": {}, "calls": [], "embedded": [], "day": 0}
+    archive = {"rows": {}, "calls": [], "embedded": [], "days": 30, "day": 0}
 
     def purge():
         for key, row in list(archive["rows"].items()):
-            if row["day"] <= archive["day"] - 30:
+            if row["day"] <= archive["day"] - archive["days"]:
                 del archive["rows"][key]
 
     archive["purge"] = purge
@@ -139,6 +172,7 @@ def acp_project_gateway():
                 await agent.initialize(protocol_version=1)
                 yield agent, client
 
+        connect.endpoint = endpoint
         connect.archive = archive
         yield connect
 

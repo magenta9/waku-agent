@@ -56,6 +56,10 @@ def answer(**request):
         return response([tool_block("read_repository", {"path": "settings.toml"})], stop_reason="tool_use")
     if user == "限流时怎么处理比较好？":
         return response([text_block("建议返回 HTTP 429，让客户端退避。")])
+    if isinstance(user, str) and user.startswith("重新申请保留七天"):
+        return response([text_block("/retention  confirm\t" + user.split()[-1].replace("-", ""))])
+    if user == "请把远端对话原文保留期改成7天。" or isinstance(user, str) and "Obtain a fresh retention preview" in user:
+        return response([tool_block("manage_memory", {"action": "retention", "days": 7})], stop_reason="tool_use")
     if user == "请用工具查旧记录":
         return response([tool_block("manage_memory", {"action": "search", "query": "数据库"})], stop_reason="tool_use")
     if isinstance(user, str) and user.startswith("manage "):

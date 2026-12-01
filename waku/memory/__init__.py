@@ -67,7 +67,7 @@ class Memory:
         self.conn = conn
         self.settings = settings
         self.client = client
-        self.facts = self._make_fact_store(conn, settings)
+        self.facts = self._make_fact_store(conn, settings, client)
         self.episodes = episode_store if episode_store is not None else self._make_episode_store(conn, settings)
         # Spec 021: an enabled plugin's skills load like the person's own.
         from waku.plugins import store
@@ -91,32 +91,41 @@ class Memory:
             self.personal = self.personal_session(thread_project(self.conn, session_id, folder), session_id)
 
     def personal_session(self, project, session_id):
+        from waku.memory import sync
         from waku.memory.semantic.personal import PersonalFacts
         from waku.memory.transcripts import ProjectTranscripts
 
         if self.settings.transcript_archive and self.facts.ollama_model:
             self.transcripts = ProjectTranscripts(self.facts)
+
+        # Sample before fetching the rules: a background forget can finish during that fetch.
+        pending_forget = sync.pending_forget(self)
         personal = PersonalFacts(self.facts, project, session_id, self.client, self.settings.small_model)
+        personal.pending_forget = pending_forget
+        personal.archive_since = personal.started_at
         if personal.available:
             with self.conn:
-                self.conn.execute("INSERT INTO personal_sync_clock VALUES (?,?) ON CONFLICT(destination) "
-                                  "DO UPDATE SET observed_at=max(observed_at,excluded.observed_at)", (self.facts.destination, personal.started_at))
+                self.conn.execute(
+                    "INSERT INTO personal_sync_clock(destination,observed_at,server_at) VALUES (?1,?2,?2) "
+                    "ON CONFLICT(destination) DO UPDATE SET observed_at=max(observed_at,excluded.observed_at), "
+                    "server_at=excluded.server_at", (self.facts.destination, personal.started_at))
         else:
             from datetime import datetime, timedelta
 
             # Order disconnected requests on this machine without moving an old write to its retry time.
             personal.trusted_time = False
             with self.conn:
-                self.conn.execute("INSERT OR IGNORE INTO personal_sync_clock VALUES(?,?)",
+                self.conn.execute("INSERT OR IGNORE INTO personal_sync_clock(destination,observed_at) VALUES(?,?)",
                                   (self.facts.destination, "0001-01-01T00:00:00+00:00"))
-                last = self.conn.execute("SELECT observed_at FROM personal_sync_clock WHERE destination=?",
-                                         (self.facts.destination,)).fetchone()[0]
+                last, personal.archive_since = self.conn.execute(
+                    "SELECT observed_at,server_at FROM personal_sync_clock WHERE destination=?", (self.facts.destination,)
+                ).fetchone()
                 personal.started_at = (datetime.fromisoformat(last) + timedelta(microseconds=1)).isoformat()
                 self.conn.execute("UPDATE personal_sync_clock SET observed_at=? WHERE destination=?",
                                   (personal.started_at, self.facts.destination))
         return personal
 
-    def retry_personal_sync(self):
+    def retry_personal_sync(self, stopped, active_sessions):
         from waku.memory import sync
 
         if self.settings.personal_memory and self.settings.semantic_store == "supabase":
@@ -128,10 +137,10 @@ class Memory:
                                         "WHERE destination=? ORDER BY id LIMIT 1", (self.facts.destination,)).fetchone()
             if row:
                 project = None if row["memory_scope"] == "personal" else row["memory_scope"]
-                sync.drain(self, self.personal_session(project, row["session_id"]))
+                sync.drain(self, self.personal_session(project, row["session_id"]), stopped=stopped, active_sessions=active_sessions)
 
     @staticmethod
-    def _make_fact_store(conn, settings):
+    def _make_fact_store(conn, settings, client=None):
         # Every branch here returns something that satisfies FactStore
         # (semantic/base.py) and is held to it by the conformance suite — which
         # is the whole reason a hosted service can stand in for local SQLite
@@ -139,7 +148,7 @@ class Memory:
         if settings.semantic_store == "supabase":
             from waku.memory.semantic.supabase_store import SupabaseFactStore
 
-            return SupabaseFactStore(settings)
+            return SupabaseFactStore(settings, client)
         if settings.semantic_store == "mem0":
             from waku.memory.semantic.mem0_store import Mem0FactStore
 
@@ -223,8 +232,8 @@ class Memory:
             (reply, session_id, source, _json.dumps(meta) if meta else None, scope, recorded, observed, offline_order),
         )
         if source == "acp" and self.personal:
-            self.conn.execute("INSERT INTO personal_sync(assistant_id,user_id,archive,destination) VALUES(?,?,?,?)",
-                              (row.lastrowid, user.lastrowid, int(bool(self.transcripts)), self.facts.destination))
+            self.conn.execute("INSERT INTO personal_sync(assistant_id,user_id,archive,destination,archive_since) VALUES(?,?,?,?,?)",
+                              (row.lastrowid, user.lastrowid, int(bool(self.transcripts)), self.facts.destination, self.personal.archive_since))
         self.conn.commit()
         return row.lastrowid
 
@@ -367,7 +376,7 @@ class Memory:
         sent by consolidation."""
         return self.settings.memory_mode == "plugin" or self.plugin_captures
 
-    def maybe_consolidate(self, notify=None, report: str = "", recalled: str = "", *, personal=None) -> None:
+    def maybe_consolidate(self, notify=None, report: str = "", recalled: str = "", *, personal=None, through_id=None) -> None:
         """`report` is the research report this turn saved, if it saved one
         (spec 009 B): its findings stay in it, not in loose facts. `recalled`
         is the memory this turn read: a fact that only repeats it is not kept
@@ -386,7 +395,7 @@ class Memory:
             # again. save_note and the report upload still use self.remember:
             # the person asked for them.
             remember=None if self._server_extracts() else self.remember,
-            personal=personal or self.personal,
+            personal=personal or self.personal, through_id=through_id,
             report=report,
             recalled=recalled,
             send_if_paused=self.remember if self._server_extracts() else None,

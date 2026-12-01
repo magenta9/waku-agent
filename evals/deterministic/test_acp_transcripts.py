@@ -26,12 +26,9 @@ def test_lookup_reads_facts_then_unexpired_same_project_messages(tmp_path, chat,
         assert all(name in answer for name in names)
         answer = await chat(tmp_path / "b", fork, "工位名的三个备选分别是什么？")
         assert not any(name in answer for name in names)
-        expired = set(gateway.archive["rows"])
         gateway.archive["day"] += 30
         answer = await chat(tmp_path / "c", repo, "工位名的三个备选分别是什么？")
         assert not any(name in answer for name in names)
-        gateway.archive["purge"]()
-        assert expired.isdisjoint(gateway.archive["rows"])
         assert "蓝莓部署" in await chat(tmp_path / "c", repo, "我们为什么选择数据库？")
         with sqlite3.connect(tmp_path / "a" / "state.db") as conn:
             assert conn.execute("SELECT 1 FROM chat_log WHERE content LIKE '%秋芒%'").fetchone()

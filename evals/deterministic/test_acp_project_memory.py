@@ -8,6 +8,7 @@ import pytest
 from evals.fixtures.acp_project import (  # noqa: F401
     acp_project_chat,
     acp_project_gateway,
+    acp_unscoped_facts,
     git,
     prompt,
 )
@@ -53,15 +54,58 @@ def test_project_scope_across_installations_branches_worktrees_and_forks(tmp_pat
 
 def test_incomplete_extraction_retries_from_the_original_messages(tmp_path, chat):
     async def exercise():
-        await chat(tmp_path / "delayed", tmp_path, "我偏好九月蓝茶。", "再试一次")
+        assert "synced" in await chat(tmp_path / "delayed", tmp_path, "我偏好九月蓝茶。", "再试一次", "/sync")
         assert "九月蓝茶" in await chat(tmp_path / "new", tmp_path, "我喜欢什么茶？")
 
     asyncio.run(asyncio.wait_for(exercise(), 45))
 
 
+def test_personal_lookup_without_a_project_hides_other_decisions(gateway, no_project_facts):
+    store = no_project_facts
+    facts = gateway.archive["facts"]
+    facts.append({"id": 8, "chunk_id": "proj", "source": "部署", "text": "蓝莓部署选择数据库。", "memory_scope": "repo-other"})
+    facts.append({"id": 9, "chunk_id": "lunch", "source": "午餐偏好", "text": "午餐只吃蜜柚沙拉。",
+                  "memory_scope": "personal", "since": "2020-01-01T00:00:00+00:00"})
+    found = store.search("饮食", 8)
+    assert any("旧资料" in line for line in found)
+    assert any("蜜柚" in line for line in found)
+    assert all("蓝莓" not in line for line in found)
+    listed = store.list()
+    assert {row["id"] for row in listed} == {1, 9}
+    assert all(row["id"] != 8 for row in store.search_with_ids("部署"))
+    assert not store.update(8, "Changed outside this project.")
+    assert not store.delete(8)
+    assert facts[1]["text"] == "蓝莓部署选择数据库。"
+    assert store.delete(9)
+    assert all(row["id"] != 9 for row in facts)
+    rules = store.supabase.rpc("waku_forgetting_rules", {}).execute().data["rules"]
+    assert any(rule["topic"] == "午餐偏好" for rule in rules)
+
+
+@pytest.mark.parametrize("operation,new_scope", [
+    ("update", "repo-other"), ("update", "personal"), ("delete", "repo-other"), ("delete", "personal"),
+])
+def test_no_project_write_checks_scope_at_mutation(gateway, no_project_facts, operation, new_scope):
+    store = no_project_facts
+    legacy = gateway.archive["facts"][0]
+    original = legacy["text"]
+
+    def move_before_write(request):
+        if request.method in ("PATCH", "DELETE"):
+            legacy["memory_scope"] = new_scope
+
+    store.supabase.postgrest.session.event_hooks["request"].append(move_before_write)
+    if operation == "update":
+        assert not store.update(legacy["id"], "replacement")
+    else:
+        assert not store.delete(legacy["id"])
+    assert legacy in gateway.archive["facts"] and legacy["text"] == original
+
+
 def test_existing_supabase_setup_keeps_its_original_lookup(tmp_path, chat):
     old_mode = asyncio.run(chat(tmp_path / "ordinary", tmp_path, "以前的记录是什么？", personal=False))
     assert "[旧事实]" in old_mode
+
 
 def test_changing_origin_prevents_reuse_or_replay_into_a_fork(tmp_path, gateway):
     from acp import RequestError
@@ -113,21 +157,19 @@ def test_replacement_local_repository_does_not_inherit_its_predecessor(tmp_path,
     asyncio.run(asyncio.wait_for(exercise(), 45))
 
 
-def test_ssh_home_relative_remote_is_separate_from_server_absolute_remote(tmp_path, chat):
-    repo = tmp_path / "repo"
-    git("init", repo)
-    git("-C", repo, "remote", "add", "origin", "git@code.example:team/repo.git#one?rev")
+def test_ssh_home_relative_remote_is_separate_from_server_absolute_remote(tmp_path):
+    from waku.memory.project import repository_key
 
-    async def exercise():
-        await chat(tmp_path / "one", repo, "选择数据库是 Supabase，因为蓝莓部署需要换机恢复。")
-        for other in ("git@code.example:/team/repo.git#one?rev", "code.example:team/repo.git#one?rev",
-                      "ssh://git@code.example/~/team/repo.git", "git@code.example:team/repo.git#two?rev",
-                      "git@code.example:team/repo.git#one?different"):
-
-            git("-C", repo, "remote", "set-url", "origin", other)
-            assert "蓝莓部署" not in await chat(tmp_path / "two", repo, "为什么选它？")
-
-    asyncio.run(asyncio.wait_for(exercise(), 45))
+    git("init", tmp_path)
+    git("-C", tmp_path, "remote", "add", "origin", "git@code.example:team/repo.git#one?rev")
+    original = repository_key(tmp_path)
+    assert original is not None
+    for other in ("git@code.example:/team/repo.git#one?rev", "code.example:team/repo.git#one?rev",
+                  "ssh://git@code.example/~/team/repo.git", "git@code.example:team/repo.git#two?rev",
+                  "git@code.example:team/repo.git#one?different"):
+        git("-C", tmp_path, "remote", "set-url", "origin", other)
+        key = repository_key(tmp_path)
+        assert key is not None and key != original
 
 
 def test_clone_with_local_path_origin_follows_source_repository(tmp_path, chat):
@@ -164,3 +206,24 @@ def test_visible_legacy_fact_can_be_managed_but_other_project_remains_private(tm
         assert "蓝莓部署" in await chat(home, repo, "请用工具查旧记录")
 
     asyncio.run(asyncio.wait_for(exercise(), 90))
+
+
+def test_edit_of_project_decision_survives_an_earlier_offline_forget(gateway, no_project_facts):
+    project = "repo-blue"
+    row = {"id": 8, "source": "catering", "text": "old lunch", "chunk_id": "menu",
+           "memory_scope": project, "project_source_at": "2020-01-01T00:00:00+00:00"}
+    gateway.archive["facts"].append(row)
+    rpc = no_project_facts.supabase.rpc
+    cutoff = rpc("waku_forgetting_rules", {}).execute().data["observed_at"]
+    new_text = "午餐改吃面条。"
+    assert no_project_facts.update(8, new_text, scopes=(project,))
+    candidates = rpc("waku_forget_candidates", {"request_key": "dfa946e2-ec6c-4f1b-89f1-b816bbb71f5e", "requested_at": cutoff,
+                                                "collection": "project_changes", "after_id": 0}).execute().data
+    assert all(r["id"] != 8 for r in candidates["items"])
+    status = rpc("forget_waku_preference_once", {
+        "request_key": "dfa946e2-ec6c-4f1b-89f1-b816bbb71f5e", "requested_at": cutoff, "topic_name": "午餐",
+        "expected_revision": candidates["revision"], "fact_ids": [], "history_ids": [], "project_changes": [],
+    }).execute().data
+    assert status == "forgotten"
+    found = no_project_facts.ranked_rows("午餐", 8, project)
+    assert any(r["id"] == 8 and r["text"] == new_text for r in found)

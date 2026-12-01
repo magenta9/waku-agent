@@ -205,13 +205,12 @@ class Waku:
             # to the plain loop below (same fail-open rule as the retrieval gate).
             result = None
             personal = self.memory.personal if repository is not None else None
-            backlog = sync.drain(self.memory, personal) if personal else 0
-            sync_status = personal is not None and user_message.strip() == "/sync"
+            command = user_message.split()
+            sync_status = personal is not None and command[:1] == ["/sync"]
+            if personal and personal.pending_forget and not sync_status:
+                personal.available = False
             if sync_status:
-                reply = "Memory synced." if personal.available else "Remote memory is unavailable."
-                if sync.counts(self.memory)[0] or sync.action_count(self.memory):
-                    reply = "Waku is retrying pending memory writes."
-                result = LoopResult(reply=reply)
+                result = LoopResult(reply=sync.sync_command(self.memory, personal, command))
             elif repository is not None and user_message.split(maxsplit=1)[:1] == ["/retention"]:
                 archive = self.memory.transcripts
                 if archive:
@@ -259,7 +258,7 @@ class Waku:
             # sends nothing more and the card points at that memory.
             kept_report = reports.kept_body(result.reply, result.tool_calls)
             reply, report = reports.save(
-                result.reply, self.memory.remember,
+                result.reply, self.memory.remember if repository is None else None,
                 lambda r: reports.is_company_research(
                     metered(self.client, "report", notify), self.settings.small_model, r),
                 tool_calls=result.tool_calls)
@@ -309,15 +308,12 @@ class Waku:
                                                tool_calls=result.tool_calls,
                                                source=source, meta=meta)
             if personal:
-                sync.drain(self.memory, personal, current_row=row_id, notify=notify)
-                pending = sync.counts(self.memory)
-                actions = sync.action_count(self.memory)
-                if pending[0] or actions:
-                    unit = "exchange" if pending[0] == 1 else "exchanges"
-                    result.reply += (f"\n\nMemory sync pending: {pending[0]} {unit}; {pending[1]} awaiting long-term memory processing"
-                                     f", {pending[2]} awaiting transcript archiving, {actions} pending explicit memory changes.")
-                elif backlog and not sync_status:
-                    result.reply += "\n\nMemory synced."
+                sync.finish_turn(self.memory, personal, row_id, notify)
+                if notice := sync.status(self.memory):
+                    if sync_status and result.reply in ("Memory synced.", "Memory writes are pending."):
+                        result.reply = notice
+                    else:
+                        result.reply += "\n\n" + notice
             elif self.memory is not None:
                 # Spec 009 B: a turn that saved a report keeps at most two
                 # facts, about the person; the findings stay in the report.
@@ -490,16 +486,14 @@ class Waku:
         flag-off default — loop-as-a-node can never drift from loop-as-default."""
         tools = self.tools if tools is None else tools
         excerpts = []
-        personal = getattr(self.memory, "personal", None)
+        personal = self.memory.personal
         window = self.settings.history_turns * 2
         history = self.session.history[-window:]
         defaults = []
         if not personal or personal.available:
             with sync.remote_access(personal) if personal else nullcontext():
-                if recall_transcripts:
-                    system = self.session.build_system(user_message, notify=notify, excerpts=excerpts)
-                else:
-                    system = self.session.build_system(user_message, notify=notify)
+                system = self.session.build_system(user_message, notify=notify,
+                                                   excerpts=excerpts if recall_transcripts else None)
                 if personal:
                     defaults = personal.reply_defaults()
                     if personal.forgotten:

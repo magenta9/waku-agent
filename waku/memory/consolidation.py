@@ -176,10 +176,7 @@ def distill(client, small_model: str, prompt: str) -> dict | None:
             messages=[{"role": "user", "content": prompt}],
         )
         text = "".join(b.text for b in response.content if b.type == "text")
-        if "{" not in text:  # a reasoning-only / truncated reply, not a parse error
-            return None
-        data = json.loads(text[text.index("{") : text.rindex("}") + 1])
-        return data if isinstance(data, dict) else None
+        return json.loads(text[text.index("{") : text.rindex("}") + 1])
     except Exception:
         return None  # never lose the log — it stays unconsolidated for next time
 
@@ -225,7 +222,7 @@ def _additional_project_facts(facts, rows, personal, client, model):
     return [f for f in facts if f["scope"] == "personal"] + [f for n, f in enumerate(proposed) if n in extra]
 
 
-def _keep_personal(conn, client, model, personal) -> list[dict]:
+def _keep_personal(conn, client, model, personal, through_id=None) -> list[dict]:
     binding = (personal.session_id, personal.scope)
     rows = conn.execute(
         "SELECT id, role, content, meta, created_at, preference_observed_at, offline_order_at FROM chat_log WHERE session_id = ? AND memory_scope = ? "
@@ -233,11 +230,13 @@ def _keep_personal(conn, client, model, personal) -> list[dict]:
         "(q.user_id=chat_log.id OR q.assistant_id=chat_log.id) AND q.destination<>?) ORDER BY id LIMIT 16",
         (*binding, personal.store.destination),
     ).fetchall()
-    if not rows:
+    if not rows or (through_id is not None and rows[0]["id"] > through_id):
         return []
     cached = conn.execute("SELECT last_id,facts FROM personal_distillations WHERE first_id=?", (rows[0]["id"],)).fetchone()
     if cached:
         rows = [row for row in rows if row["id"] <= cached["last_id"]]
+    elif through_id is not None:
+        rows = [row for row in rows if row["id"] <= through_id]
     earlier = conn.execute(
         "SELECT role, content, created_at, preference_observed_at FROM chat_log WHERE session_id = ? AND memory_scope = ? "
         "AND id < ? ORDER BY id DESC LIMIT 6", (*binding, rows[0]["id"]),
@@ -332,6 +331,7 @@ def kept_if_due(
     recalled: str = "",
     send_if_paused: Remember | None = None,
     personal=None,
+    through_id=None,
 ) -> list[dict]:
     """The facts this consolidation kept, each as {subject, content, project,
     memory_id, sent}. [] when it was not due or nothing was worth keeping.
@@ -364,7 +364,7 @@ def kept_if_due(
     """
     if personal:
         try:
-            return _keep_personal(conn, client, small_model, personal)
+            return _keep_personal(conn, client, small_model, personal, through_id)
         except ScreeningUnavailable:
             return []
     rows = conn.execute(

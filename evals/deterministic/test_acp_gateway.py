@@ -60,13 +60,13 @@ def test_waku_threads_resume_without_sharing_working_history(tmp_path):
 
     async def exercise():
         client = Client()
-        (tmp_path / ".env").write_text("WAKU_HISTORY_TURNS=1\n")
         env = {
             "WAKU_HOME": str(tmp_path),
             "HOME": str(tmp_path),
             "PATH": str(Path(sys.prefix) / "bin"),
             "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
             "PYTHON_DOTENV_DISABLED": "1",
+            "WAKU_HISTORY_TURNS": "1",
         }
 
         def launch():
@@ -96,6 +96,7 @@ def test_waku_threads_resume_without_sharing_working_history(tmp_path):
             await agent.load_session(session_id=a, cwd=str(tmp_path), mcp_servers=[])
             assert client.updates[-1] == (a, "agent_message_chunk", "已核对。")
             assert client.updates[0] == (a, "user_message_chunk", "茉莉")
-            assert "茉莉" in await ask(agent, a, "继续")
+            reply = await ask(agent, a, "继续")
+            assert "查日历" in reply and "茉莉" not in reply
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=40))

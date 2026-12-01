@@ -127,16 +127,18 @@ send your message. Returning to a thread restores its own recent conversation.
 
 ### Recall a decision on another Mac
 
-Use a dedicated Supabase project for personal memory. On a new project, run
-[`init_personal_memory.sql`](../sql/init_personal_memory.sql) in the SQL editor.
-Next, run [`scope_personal_facts.sql`](../sql/scope_personal_facts.sql). An
-existing private Waku database can start with the second script. It preserves
-older facts and labels their repository as unknown. Then run
-[`project_transcripts.sql`](../sql/project_transcripts.sql) to enable conversation recall, followed by
-[`transcript_retention.sql`](../sql/transcript_retention.sql) to configure its retention period. Apply
-[`preference_corrections.sql`](../sql/preference_corrections.sql) once to track personal preference changes.
-Then run [`forget_personal_preference.sql`](../sql/forget_personal_preference.sql) to enable selective forgetting.
-Apply [`restore_personal_transcripts.sql`](../sql/restore_personal_transcripts.sql) for offline recovery.
+Use a dedicated Supabase project for personal memory. In its SQL editor, apply
+the following migrations in order. On an existing private Waku project, start
+at the first migration you have not applied. Each script runs once.
+
+1. [Create the private fact store](../sql/init_personal_memory.sql) on a new project.
+2. [Add project scopes](../sql/scope_personal_facts.sql). Existing facts keep their content and have an unknown project.
+3. [Create the transcript archive and expiry job](../sql/project_transcripts.sql).
+4. [Add the transcript retention policy](../sql/transcript_retention.sql).
+5. [Track preference corrections](../sql/preference_corrections.sql).
+6. [Enable selective forgetting](../sql/forget_personal_preference.sql).
+7. [Enable offline recovery](../sql/restore_personal_transcripts.sql).
+8. [Apply forgetting to preference history and saved project decisions](../sql/atomic_preference_forgetting.sql).
 
 On each Mac, set `WAKU_SEMANTIC_STORE=supabase`, `WAKU_PERSONAL_MEMORY=1`,
 `SUPABASE_URL` and `SUPABASE_SERVICE_KEY` in Waku's home configuration.
@@ -156,10 +158,18 @@ threads and installations use Chinese. Ask what you preferred before to recall t
 previous value. Waku can explain a change only when it has evidence for it.
 
 Ask Waku to forget a preference, such as your usual lunch. It removes matching
-personal facts and their former values. It keeps the topic and time of your
+personal facts and former values up to the time covered by the request. A later
+preference survives. Waku also removes the forgotten details from saved project
+decisions and keeps the remaining decision searchable. It keeps the topic and time of your
 request so older conversations cannot teach it the preference again. Waku
 can still use unrelated parts of those messages. Archived originals expire on
 their normal schedule. T3 retains its own thread history.
+
+An upgrade keeps the cutoff of each earlier forget request. Waku screens older
+project decisions and former preferences during recall. Copies left in long-term
+storage by a request completed before migration 8 stay there until a new request
+covers them. Earlier databases recorded only when a former value ended. Waku
+treats matching former values with an unknown start as eligible for deletion.
 
 To retain source messages, configure the local Ollama embedding model and set
 `WAKU_TRANSCRIPT_ARCHIVE=1` after running the transcript migration. With both
@@ -175,13 +185,18 @@ If Supabase is unreachable and your chat model is online, Waku can answer your
 current message. It withholds older context when it cannot check the latest
 forget requests. The reply shows how many exchanges and explicit memory changes
 are waiting in your local Waku home. Keep that home until sync finishes.
-Send `/sync` to retry and see the status. Waku also retries on the next turn and
-every 30 seconds while the ACP provider is running and idle. Another thread on
-the same installation can finish the work after a restart.
+Send `/sync` to retry and see the status. A background worker retries queued
+work while you chat. Another thread on the same installation can finish the
+work after a restart. If an older installation queued work before Waku tracked
+its destination, verify the original Supabase URL and enter
+`/sync bind <original Supabase URL>` to release those entries to that project.
 
 Each pending exchange belongs to its original Supabase project. Waku keeps
 long-term decisions even if their source messages expire before reconnection.
-Turning off transcript archiving pauses queued uploads. Preference corrections
+Waku dates a recovered transcript from its server observation or the last
+known contact with Supabase before that exchange. Without either timestamp,
+it skips the transcript and can still extract a long-term decision. Turning
+off transcript archiving pauses queued uploads. Preference corrections
 and forget requests on another installation still apply when old messages return.
 An offline forget covers information up to this installation's last contact with
 Supabase. A value saved later on another machine takes precedence. On a new
@@ -200,12 +215,12 @@ count for approval. Extending the period takes effect immediately. Use
 `/retention` or `waku config retention` to see the active period.
 
 In a Waku thread, ask “Why did we choose this database?” to recall a decision.
-Ask “Check the current repository configuration and tell me which file sets
-the database” to inspect tracked text in the working tree. Waku can list
-directories and cite the file it reads, including local edits to tracked
-files. XML and plist lookups show parsed settings and omit comments and embedded
-markup. Credential files are excluded. Switch to a coding agent in T3 to edit
-a file or run a project command.
+Ask “Check settings.toml in this repository. Which port does the server use?”
+to read the current working tree, including local edits to tracked files.
+Waku cites the path it reads. For configuration files it shows selected
+settings, including ports, token limits and database engines. For YAML it reads
+simple top-level settings at the start of the file. Switch to a coding agent
+in T3 to edit a file or run a project command.
 
 ## 4. Watch it remember
 

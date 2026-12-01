@@ -613,9 +613,10 @@ shows those instead. A proxy that does not know the turn leaves the estimate.
   `waku/key_locations.py` reports those places to the setup page and to
   `waku connections`, as paths and yes or no, never a value.
 
-The personal ACP gateway records pending memory writes in the same SQLite
-transaction as the local exchange. The queue in `waku/memory/sync.py` retries
-work for its original Supabase project on a turn or while the provider is idle.
+Waku records pending personal memory writes in the same SQLite
+transaction as the local exchange. A background worker in `waku/memory/sync.py`
+uses its own SQLite connection to retry work for the original Supabase project.
+ACP session registration and replay live in `waku/runtime/acp_sessions.py`.
 Recovery uses the original source time for expiry and the same identifiers
 when a remote commit succeeds but its reply is lost.
 

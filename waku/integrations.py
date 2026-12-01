@@ -358,9 +358,9 @@ INTEGRATIONS: tuple[Integration, ...] = (
                  EnvField("SUPABASE_SERVICE_KEY", "Service key", required=True, secret=True,
                           help="Waku uses this key to read and write private facts."),
                  EnvField("WAKU_PERSONAL_MEMORY", "Project memory in T3", FieldKind.BOOL,
-                          help="Use after applying the private personal memory schema and scope migration."),
+                          help="Apply the personal memory migrations in order (docs/getting-started.md, Recall a decision on another Mac)."),
                  EnvField("WAKU_TRANSCRIPT_ARCHIVE", "Retain T3 conversations", FieldKind.BOOL,
-                          help="Requires project memory, the transcript migration and local Ollama embeddings."),
+                          help="Requires the personal memory setup and local Ollama embeddings."),
                  EnvField("WAKU_OLLAMA_EMBED_MODEL", "Local Ollama embedding model",
                           help="Set qwen3-embedding:4b to embed with Ollama on this computer. "
                                "Leave empty to use OPENAI_API_KEY for embeddings.")),

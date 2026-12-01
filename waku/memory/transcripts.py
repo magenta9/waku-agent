@@ -22,7 +22,8 @@ class ProjectTranscripts:
     def save(self, exchange_id: str, project: str | None, user: str, reply: str, recorded_at: str | None,
              *, original_time: str | None = None) -> None:
         if original_time:
-            original_time = datetime.fromisoformat(original_time).replace(tzinfo=UTC).isoformat()
+            stamp = datetime.fromisoformat(original_time)
+            original_time = (stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
             cutoff = self.store.supabase.rpc("waku_transcript_cutoff", {}).execute().data
             if datetime.fromisoformat(original_time) <= datetime.fromisoformat(cutoff):
                 return

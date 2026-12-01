@@ -50,7 +50,7 @@ def _registry() -> ToolRegistry:
 
 
 class _Memory:
-    def gated_retrieve(self, message, notify=None):
+    def gated_retrieve(self, message, notify=None, *, excerpts=None):
         return "- Emily is Sean's designer."
 
     def matching_skills(self, message):

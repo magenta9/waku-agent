@@ -6,6 +6,17 @@ on:
     branches: [main]
 
 jobs:
+  personal-memory-sql:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the personal memory schema in a fresh PostgreSQL cluster
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16-cron postgresql-16-pgvector
+          pg_virtualenv -v 16 -o shared_preload_libraries=pg_cron -o cron.database_name=postgres \
+            psql -X -d postgres -f evals/sql/personal_memory.sql
+
   skills-and-evals:
     runs-on: ubuntu-latest
     steps:

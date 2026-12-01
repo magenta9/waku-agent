@@ -17,6 +17,13 @@ def test_existing_home_opens_after_sync_destinations_were_added(tmp_path, gatewa
                                         archive INTEGER NOT NULL);
             CREATE TABLE personal_sync_clock (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                                               observed_at TEXT NOT NULL);
+            CREATE TABLE personal_sync_actions (
+                id INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, scope TEXT NOT NULL,
+                operation TEXT NOT NULL, subject TEXT NOT NULL, content TEXT NOT NULL, observed_at TEXT NOT NULL,
+                trusted INTEGER NOT NULL
+            );
+            INSERT INTO personal_sync_actions VALUES (1,'legacy-note','default','personal','personal',
+                                                      '纸张','旧安装使用紫纸。','2026-01-01T00:00:00+00:00',1);
             INSERT INTO personal_sync VALUES (12, 11, 1);
             INSERT INTO personal_sync_clock VALUES (1, '2026-01-01');
             CREATE TABLE chat_log (id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL,
@@ -30,18 +37,28 @@ def test_existing_home_opens_after_sync_destinations_were_added(tmp_path, gatewa
 
     async def exercise():
         assert "没有记忆" in await chat(home, tmp_path, "早上好")
-        assert "synced" in await chat(home, tmp_path, "/sync")
+        status = await chat(home, tmp_path, "/sync")
+        assert "2 pending memory writes" in status and "Memory synced." not in status
+        assert f"/sync bind {gateway.endpoint}" in status
+        assert "Confirm the original Supabase URL" in await chat(home, tmp_path, "/sync bind https://elsewhere.test")
+        assert not any(row["content"] == "legacy message" for row in gateway.archive["rows"].values())
+        assert not any("紫纸" in row["text"] for row in gateway.archive["facts"])
 
     asyncio.run(asyncio.wait_for(exercise(), 45))
     with sqlite3.connect(database) as conn:
-        assert conn.execute("SELECT * FROM personal_sync WHERE assistant_id=12").fetchone() == (12, 11, 1, "")
+        assert conn.execute("SELECT assistant_id,user_id,archive,destination FROM personal_sync WHERE assistant_id=12").fetchone() == (12, 11, 1, "")
         assert conn.execute("SELECT observed_at FROM personal_sync_clock WHERE destination=''").fetchone() == ("2026-01-01",)
         assert conn.execute("SELECT 1 FROM personal_sync_clock WHERE destination=?", (gateway.endpoint,)).fetchone()
         assert conn.execute("SELECT content FROM chat_log WHERE id=11").fetchone() == ("legacy message",)
         conn.execute("INSERT INTO personal_distillations VALUES (11,12,'[]')")
-        conn.execute("DELETE FROM chat_log WHERE id=11")
-        assert not conn.execute("SELECT 1 FROM personal_distillations WHERE first_id=11").fetchone()
+    assert "synced" in asyncio.run(chat(home, tmp_path, f"/sync bind {gateway.endpoint}"))
+    assert any("紫纸" in row["text"] for row in gateway.archive["facts"])
+    with sqlite3.connect(database) as conn:
+        assert not conn.execute("SELECT 1 FROM personal_sync_actions WHERE request_id='legacy-note'").fetchone()
         assert not conn.execute("SELECT 1 FROM personal_sync WHERE assistant_id=12").fetchone()
+        assert conn.execute("SELECT consolidated FROM chat_log WHERE id=12").fetchone() == (1,)
+        assert not conn.execute("SELECT 1 FROM personal_distillations WHERE first_id=11").fetchone()
+        assert not conn.execute("SELECT 1 FROM personal_sync_clock WHERE destination=''").fetchone()
 
 
 def test_restart_recovers_a_disconnected_exchange(tmp_path, gateway, chat):
@@ -51,14 +68,16 @@ def test_restart_recovers_a_disconnected_exchange(tmp_path, gateway, chat):
     decision = "选择数据库：选择 Supabase，因为蓝莓部署需要换机恢复。"
 
     async def exercise():
+        await chat(home, repo, "早上好")
         gateway.archive["offline"] = True
         reply = await chat(home, repo, decision)
         assert "没有记忆" in reply and "sync pending" in reply
         assert "2 exchanges" in await chat(home, repo, "继续。")
-        assert not gateway.archive["rows"]
+        assert not any(row["content"] == decision for row in gateway.archive["rows"].values())
         gateway.archive["offline"] = False
+        assert "synced" in await chat(home, repo, "/sync")
         reply = await chat(home, repo, "现在为什么选择数据库？")
-        assert "蓝莓部署" in reply and "synced" in reply
+        assert "蓝莓部署" in reply
         await chat(home, repo, "继续。")
         assert sum(row["content"] == decision for row in gateway.archive["rows"].values()) == 1
         assert sum("蓝莓部署" in row["text"] for row in gateway.archive["facts"]) == 1
@@ -117,7 +136,7 @@ def test_lost_write_ack_and_archive_opt_out_preserve_decision(tmp_path, gateway,
         gateway.archive["offline"] = True
         await chat(home, repo, "我平时默认使用中文回复。")
         gateway.archive["offline"] = False
-        text = await chat(home, repo, "Suggest a simple dinner.", env_overrides={"WAKU_TRANSCRIPT_ARCHIVE": "0"})
+        text = await chat(home, repo, "/sync", "Suggest a simple dinner.", env_overrides={"WAKU_TRANSCRIPT_ARCHIVE": "0"})
         assert "番茄炒蛋。" in text
         assert not any(r["content"] == "我平时默认使用中文回复。" for r in gateway.archive["rows"].values())
         await chat(home, repo, "周五用蓝纸。")
@@ -265,3 +284,139 @@ def test_forget_between_project_commit_and_its_receipt_scrubs_the_remote_row(tmp
             assert "蜜柚" not in await chat(other, repo, "供餐决定是什么？")
 
     asyncio.run(asyncio.wait_for(exercise(), 60))
+
+
+def test_user_can_chat_while_another_threads_recovery_is_blocked(tmp_path, gateway, chat):
+    from threading import Event
+
+    from evals.fixtures.acp_project import prompt
+
+    home = tmp_path / "machine"
+    backlog = "旧会话的待归档消息。"
+
+    async def exercise():
+        await chat(home, tmp_path, "早上好")
+        gateway.archive["offline"] = True
+        assert "pending" in await chat(home, tmp_path, backlog)
+        gateway.archive.update(offline=False, hold_restore=backlog, retry_started=Event(), release_retry=Event())
+        async with gateway(home, tmp_path, env_overrides={"TEST_RETRY_INTERVAL": "0.1"}) as (agent, client):
+            try:
+                assert await asyncio.to_thread(gateway.archive["retry_started"].wait, 10)
+                session = (await agent.new_session(cwd=str(tmp_path), mcp_servers=[])).session_id
+                await asyncio.wait_for(prompt(agent, session, "周五用蓝纸。"), timeout=10)
+                assert "sync pending" in client.updates[-1][2]
+                assert any("蓝纸" in r["text"] for r in gateway.archive["facts"])
+            finally:
+                gateway.archive["release_retry"].set()
+        assert "synced" in await chat(home, tmp_path, "/sync")
+        assert sum(r["content"] == backlog for r in gateway.archive["rows"].values()) == 1
+
+    asyncio.run(asyncio.wait_for(exercise(), 60))
+
+
+def test_recovery_uses_server_time_for_online_and_offline_turns_with_a_fast_local_clock(tmp_path, gateway, chat):
+    import sqlite3
+
+    home = tmp_path / "machine"
+    # An archive outage leaves an online turn with a trusted observation.
+    online = "周五用蓝纸。"
+    offline = "离线原话。"
+
+    async def exercise():
+        gateway.archive["clock_offset"] = -31 * 86400
+        gateway.archive["archiving_unavailable"] = True
+        assert "pending" in await chat(home, tmp_path, online)
+        gateway.archive["offline"] = True
+        assert "pending" in await chat(home, tmp_path, offline)
+        unknown = "第一次连接前的离线原话。"
+        fresh = tmp_path / "first-contact"
+        assert "pending" in await chat(fresh, tmp_path, unknown)
+        gateway.archive["embedded"].clear()
+        gateway.archive.update(offline=False, archiving_unavailable=False, clock_offset=0)
+        with sqlite3.connect(home / "state.db") as conn:
+            assert conn.execute("SELECT count(*) FROM personal_sync WHERE archive=1").fetchone() == (2,)
+            conn.execute("UPDATE chat_log SET created_at='2099-01-01 00:00:00'")
+        assert "synced" in await chat(fresh, tmp_path, "/sync")
+        assert not any(r["content"] == unknown for r in gateway.archive["rows"].values())
+        assert "synced" in await chat(home, tmp_path, "/sync")
+        assert not any(r["content"] in (online, offline) for r in gateway.archive["rows"].values())
+        assert offline not in gateway.archive["embedded"]
+        assert any("蓝纸" in r["text"] for r in gateway.archive["facts"])
+
+    asyncio.run(asyncio.wait_for(exercise(), 45))
+
+
+def test_pending_forget_blocks_recall_until_background_recovery_can_apply_it(tmp_path, gateway, chat):
+    home = tmp_path / "machine"
+
+    async def exercise():
+        await chat(home, tmp_path, "重新保存我的午餐习惯。")
+        gateway.archive["offline"] = True
+        assert "pending" in await chat(home, tmp_path, "请忘掉我的午餐偏好。")
+        gateway.archive.update(offline=False, drop_ack="/rest/v1/rpc/waku_forget_candidates")
+        assert any("蜜柚" in r["text"] for r in gateway.archive["facts"])
+        gateway.archive["calls"].clear()
+        reply = await chat(home, tmp_path, "我有什么饮食习惯？")
+        assert "pending" in reply and "蜜柚" not in reply
+        assert "facts" not in gateway.archive["calls"]
+        gateway.archive.pop("drop_ack")
+        assert "synced" in await chat(home, tmp_path, "/sync")
+        assert not any("蜜柚" in r["text"] for r in gateway.archive["facts"])
+
+    asyncio.run(asyncio.wait_for(exercise(), 45))
+
+
+def test_unconfirmed_forget_blocks_search_and_save_until_retry(tmp_path):
+    from contextlib import closing
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from waku.db import connect
+    from waku.memory import sync
+    from waku.tools import notes
+    from waku.tools.memory_admin import make_manage_memory_tool
+
+    forget = Mock(return_value=None)
+    keep = Mock(return_value=True)
+    personal = SimpleNamespace(session_id="thread", scope="personal", started_at="2026-01-01", trusted_time=True,
+                               project=None, available=True, forgotten=[], forget=forget, keep=keep)
+    with closing(connect(tmp_path)) as conn:
+        memory = SimpleNamespace(conn=conn, facts=SimpleNamespace(destination="db"), episodes=None, personal=personal)
+        manage = make_manage_memory_tool(memory).fn
+        save = notes.make_tool(conn, memory, scoped=True).fn
+        assert "pending" in manage("forget", subject="lunch")
+        assert "unavailable" in manage("search", query="lunch")
+        assert "pending" in save("lunch", "salad", "personal")
+        keep.assert_not_called()
+
+        personal.available = True
+        sync.drain(memory, personal)
+        assert forget.call_count == 2
+        keep.assert_not_called()
+        queued = conn.execute("SELECT operation FROM personal_sync_actions ORDER BY id")
+        assert [row[0] for row in queued] == ["forget", "personal"]
+
+
+def test_active_threads_do_not_consume_the_background_batch_limit(tmp_path, monkeypatch):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from waku.db import connect
+    from waku.memory import sync
+
+    delivered = []
+    monkeypatch.setattr(sync, "apply_action", lambda memory, personal, row: delivered.append(("action", row["session_id"])))
+    monkeypatch.setattr(sync, "_deliver_exchange", lambda memory, personal, row: delivered.append(("exchange", row["session_id"])))
+    with closing(connect(tmp_path)) as conn:
+        for number, session in enumerate(["busy"] * 32 + ["idle"]):
+            user, assistant = (conn.execute("INSERT INTO chat_log(role,content,session_id) VALUES(?,'queued',?)",
+                                           (role, session)).lastrowid for role in ("user", "assistant"))
+            conn.execute("INSERT INTO personal_sync(assistant_id,user_id,archive,destination) VALUES(?,?,0,'db')",
+                         (assistant, user))
+            conn.execute("INSERT INTO personal_sync_actions(request_id,destination,session_id,scope,operation,"
+                         "subject,content,observed_at,trusted) VALUES(?,'db',?,'personal','personal','test','','2026-01-01',1)",
+                         (str(number), session))
+        conn.commit()
+        memory = SimpleNamespace(conn=conn, facts=SimpleNamespace(destination="db"), transcripts=None)
+        sync.drain(memory, SimpleNamespace(available=True), active_sessions=("busy",))
+    assert delivered == [("action", "idle"), ("exchange", "idle")]

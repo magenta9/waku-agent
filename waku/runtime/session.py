@@ -151,7 +151,7 @@ class Session:
             parts.append("\nNot available here, so never call them: "
                          + ", ".join(unavailable_tools) + ".")
 
-        if self.memory and getattr(self.memory, "personal", None):
+        if personal:
             parts.append("For this T3 conversation, your durable project decisions and personal preferences "
                          "are stored in the user's private Supabase project. SQLite holds local chat history. "
                          "Use facts labeled as this project's decisions or its retained messages for project recall. "
@@ -177,10 +177,7 @@ class Session:
             # Hero moment #1: a cheap judge decides IF we retrieve at all —
             # default-on retrieval is slow and biases answers (see
             # memory/retrieval_gate.py for the why).
-            if excerpts is None:
-                retrieved = self.memory.gated_retrieve(user_message, notify=notify)
-            else:
-                retrieved = self.memory.gated_retrieve(user_message, notify=notify, excerpts=excerpts)
+            retrieved = self.memory.gated_retrieve(user_message, notify=notify, excerpts=excerpts)
             self.retrieved = retrieved
             if retrieved:
                 parts.append("\nRelevant memory:\n" + retrieved)

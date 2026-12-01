@@ -83,7 +83,7 @@ def answer(**request):
         return response([text_block(json.dumps(decision))])
     if not request.get("tools"):
         data = extract(user) if "distill" in user else {"retrieve": user.endswith("？"), "query": "数据库与汇报",
-                                                        "former_preferences": "我以前的默认回复语言" in user}
+                                                        "former_preferences": "我以前的" in user}
         return response([text_block(json.dumps(data))])
     defaults = ""
     if isinstance(user, str):
@@ -99,6 +99,9 @@ def answer(**request):
     if isinstance(user, str) and user.startswith("请记住蓝莓部署"):
         return response([tool_block("save_note", {"scope": "project", "subject": "部署方案",
                                                   "content": "蓝莓部署要跨机恢复，因此采用 Supabase。"})],
+                        stop_reason="tool_use")
+    if user in ("午餐改吃面条。", "午餐改吃炒饭。"):
+        return response([tool_block("save_note", {"scope": "personal", "subject": "午餐偏好", "content": user})],
                         stop_reason="tool_use")
     if user == "保存项目午餐。":
         return response([tool_block("save_note", {"scope": "project", "subject": "午餐",
@@ -127,7 +130,7 @@ def answer(**request):
         return response([tool_block("read_repository", {"path": user.split(" ", 1)[1]})], stop_reason="tool_use")
     if user == "有哪些日常工具":
         return response([text_block(",".join(t["name"] for t in request["tools"]))])
-    if isinstance(user, str) and ("settings.toml" in user or user == "以前为什么选择这个工位？"):
+    if isinstance(user, str) and ("settings.toml" in user or user == "以前为什么选择这个端口？"):
         return response([tool_block("read_repository", {"path": "settings.toml"})], stop_reason="tool_use")
     if user == "限流时怎么处理比较好？":
         return response([text_block("建议返回 HTTP 429，让客户端退避。")])
@@ -144,8 +147,6 @@ def answer(**request):
     if isinstance(user, list):
         return response([text_block(str(user[-1]["content"]))])
     system = request["system"]
-    if not isinstance(system, str):
-        system = "\n".join(block["text"] for block in system)
     if user == "Suggest a simple dinner.":
         return response([text_block("番茄炒蛋。" if "[current reply default: 回复语言] 默认用中文回复" in defaults else "Try an omelet.")])
     return response([text_block(system.partition("Relevant memory:\n")[2] or "没有记忆")])
@@ -165,4 +166,5 @@ if __name__ == "__main__":
     sys.addaudithook(audit)
     embeddings = openai.OpenAI(base_url=os.environ["SUPABASE_URL"] + "/v1", api_key="test")
     with patch("openai.OpenAI", return_value=embeddings):
-        serve(factory, retry_interval=float(os.getenv("TEST_RETRY_INTERVAL", "30")))
+        serve(factory, retry_interval=float(os.getenv("TEST_RETRY_INTERVAL", "30")),
+              retry_client=lambda settings: SimpleNamespace(messages=SimpleNamespace(create=answer)))

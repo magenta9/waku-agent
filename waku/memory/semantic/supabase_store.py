@@ -24,14 +24,17 @@ import os
 import uuid
 
 from waku.config import Settings
+from waku.memory.forgetting import visible_messages
 from waku.memory.semantic.base import env_or
 
 
 class SupabaseFactStore:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, client=None):
         import openai
         from supabase import create_client
 
+        self.settings = settings
+        self.screening_client = client
         options = {}
         if getattr(settings, "personal_memory", False):
             from supabase import ClientOptions
@@ -48,6 +51,7 @@ class SupabaseFactStore:
             self.client = openai.OpenAI()
         self.embed_model = self.ollama_model or env_or("OPENAI_EMBED_MODEL", "text-embedding-3-small")
         self.top_k = settings.retrieval_top_k
+        self.personal_memory = bool(getattr(settings, "personal_memory", False))
 
     def embed(self, text: str, *, query: bool = False) -> list[float]:
         if not self.ollama_model:
@@ -73,12 +77,47 @@ class SupabaseFactStore:
             on_conflict="chunk_id",
         ).execute()
 
+    def ranked_rows(self, query: str, top_k: int, project: str | None = None) -> list[dict]:
+        embedding = self.embed(query, query=True)
+        if self.personal_memory:
+            rows = self.supabase.rpc("match_personal_facts", {
+                "query_embedding": embedding, "project_scope": project, "match_count": top_k,
+            }).execute().data or []
+            return self._screen_historical(rows, project, ranked=True)
+        return self.supabase.rpc(
+            "match_chunks", {"query_embedding": embedding, "match_count": top_k},
+        ).execute().data or []
+
+    def _screen_historical(self, rows, project=None, *, ranked=False):
+        historical = [r for r in rows if r["memory_scope"] != "personal"]
+        if not historical:
+            return rows
+        rules = self.supabase.rpc("waku_forgetting_rules", {}).execute().data["rules"]
+        if not rules:
+            return rows
+        if ranked:
+            # The ranking RPC predates project_source_at. Read current text and its
+            # observation time together so a newer decision survives an older forget.
+            scope_by_id = {r["id"]: r["memory_scope"] for r in historical}
+            query = (self.supabase.table("rag_chunks").select("id,source,text,memory_scope,project_source_at")
+                     .in_("id", list(scope_by_id)))
+            current = self._visible(query, (project,) if project else ()).execute().data or []
+            historical = [r for r in current if r["memory_scope"] == scope_by_id[r["id"]]]
+        fields = [{"content": r[key], "recorded_at": r.get("project_source_at") if r["memory_scope"] else None}
+                  for r in historical for key in ("source", "text")]
+        checked = iter(visible_messages(fields, rules, self.screening_client, self.settings.small_model))
+        safe = {}
+        for row in historical:
+            title = next(checked)["content"].strip()
+            body = next(checked)["content"].strip()
+            if body:
+                default = "project decision" if row["memory_scope"] else ""
+                safe[row["id"]] = dict(row, source=title or default, text=body)
+        return [r if r["memory_scope"] == "personal" else safe[r["id"]] for r in rows
+                if r["memory_scope"] == "personal" or r["id"] in safe]
+
     def search(self, query: str, top_k: int = 4) -> list[str]:
-        result = self.supabase.rpc(
-            "match_chunks",
-            {"query_embedding": self.embed(query, query=True), "match_count": top_k},
-        ).execute()
-        return [f"[{row['source']}] {row['text']}" for row in (result.data or [])]
+        return [f"[{row['source']}] {row['text']}" for row in self.ranked_rows(query, top_k)]
 
     # --- CRUD ----------------------------------------------------------------
     # These four went missing until 2026-08-08 and nothing noticed, because
@@ -106,17 +145,15 @@ class SupabaseFactStore:
         return "id" if isinstance(fact_id, int) or str(fact_id).isdigit() else "chunk_id"
 
     def list(self, limit: int = 200) -> list[dict]:
-        rows = (
-            self.supabase.table("rag_chunks")
-            .select("id, source, text, created_at")
-            .order("id", desc=True)
-            .limit(limit)
-            .execute()
-        )
+        columns = "id, source, text, created_at" + (", memory_scope" if self.personal_memory else "")
+        query = self.supabase.table("rag_chunks").select(columns).order("id", desc=True)
+        rows = self._visible(query, ()).limit(limit).execute().data or []
+        if self.personal_memory:
+            rows = self._screen_historical(rows)
         return [
             {"id": r["id"], "subject": r["source"], "content": r["text"],
              "source": "", "created_at": r.get("created_at")}
-            for r in (rows.data or [])
+            for r in rows
         ]
 
     def search_with_ids(self, query: str, top_k: int = 8) -> list[dict]:
@@ -127,11 +164,10 @@ class SupabaseFactStore:
         but it ships in launch-rag and anyone who followed those videos already
         has it — silently requiring them to re-run a migration is a worse trade
         than an extra select on a query that already paid for an embedding."""
-        ranked = self.supabase.rpc(
-            "match_chunks",
-            {"query_embedding": self.embed(query, query=True), "match_count": top_k},
-        ).execute()
-        chunk_ids = [r["chunk_id"] for r in (ranked.data or [])]
+        ranked = self.ranked_rows(query, top_k)
+        if self.personal_memory:
+            return [{"id": r["id"], "subject": r["source"], "content": r["text"]} for r in ranked]
+        chunk_ids = [r["chunk_id"] for r in ranked]
         if not chunk_ids:
             return []
         rows = (
@@ -149,11 +185,16 @@ class SupabaseFactStore:
             if c in by_chunk
         ]
 
-    @staticmethod
-    def _visible(query, scopes: tuple[str, ...]):
-        if scopes:
-            return query.or_(f"memory_scope.is.null,memory_scope.in.({','.join(scopes)})")
+    def _visible(self, query, scopes: tuple[str, ...]):
+        if self.personal_memory:
+            allowed = ",".join(scopes or ("personal",))
+            return query.or_(f"memory_scope.is.null,memory_scope.in.({allowed})")
         return query
+
+    @staticmethod
+    def _same_scope(query, row):
+        scope = row["memory_scope"]
+        return query.eq("memory_scope", scope) if scope is not None else query.is_("memory_scope", "null")
 
     def update(self, fact_id: int | str, content: str, subject: str | None = None, *,
                scopes: tuple[str, ...] = ()) -> bool:
@@ -162,25 +203,51 @@ class SupabaseFactStore:
         the new one not at all — the silent-wrong-answer failure this whole
         file is a reaction to."""
         column = self._column_for(fact_id)
-        lookup = self.supabase.table("rag_chunks").select("source").eq(column, fact_id)
+        columns = "id,source,memory_scope" if self.personal_memory else "source"
+        lookup = self.supabase.table("rag_chunks").select(columns).eq(column, fact_id)
         current = self._visible(lookup, scopes).execute()
         if not current.data:
             return False
-        new_subject = (subject or current.data[0]["source"]).lower().strip()
-        change = (
-            self.supabase.table("rag_chunks")
-            .update({
-                "source": new_subject,
-                "text": content,
-                "embedding": self.embed(f"{new_subject}: {content}"),
-            })
-            .eq(column, fact_id)
-        )
-        return bool(self._visible(change, scopes).execute().data)
+        row = current.data[0]
+        new_subject = (subject or row["source"]).lower().strip()
+        embedding = self.embed(f"{new_subject}: {content}")
+        if self.personal_memory and row["memory_scope"] not in (None, "personal"):
+            return self.supabase.rpc("edit_waku_project_decision", {
+                "fact_id": row["id"], "project_key": row["memory_scope"], "prior_subject": None if subject else row["source"],
+                "subject": new_subject, "statement": content, "embedding": embedding,
+            }).execute().data
+        change = self.supabase.table("rag_chunks").update({
+            "source": new_subject, "text": content, "embedding": embedding,
+        }).eq(column, fact_id)
+        if self.personal_memory:
+            change = self._same_scope(change, current.data[0])
+            if not subject:
+                change = change.eq("source", current.data[0]["source"])
+        return bool(change.execute().data)
+
+    def _forget_personal_fact(self, row: dict) -> bool:
+        from waku.memory.semantic.personal import forget_preference
+
+        context = self.supabase.rpc("waku_forgetting_rules", {}).execute().data
+        return bool(forget_preference(self, self.screening_client, getattr(self.settings, "small_model", None), row["source"],
+                                      str(uuid.uuid4()), context["observed_at"], fact_id=row["id"]))
 
     def delete(self, fact_id: int | str, *, scopes: tuple[str, ...] = ()) -> bool:
-        change = self.supabase.table("rag_chunks").delete().eq(self._column_for(fact_id), fact_id)
-        return bool(self._visible(change, scopes).execute().data)
+        column = self._column_for(fact_id)
+        table = self.supabase.table("rag_chunks")
+        change = table.delete().eq(column, fact_id)
+        if self.personal_memory:
+            lookup = table.select("id,source,memory_scope").eq(column, fact_id)
+            found = self._visible(lookup, scopes).execute().data
+            if not found:
+                return False
+            row = found[0]
+            if row["memory_scope"] == "personal":
+                if scopes:
+                    raise ValueError("Use manage_memory forget with the topic of this personal preference.")
+                return self._forget_personal_fact(row)
+            change = self._same_scope(change, row)
+        return bool(change.execute().data)
 
     def settle(self, timeout: float = 120.0) -> bool:
         """Already settled. The embedding is computed before the INSERT, so the

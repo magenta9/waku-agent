@@ -35,7 +35,7 @@ sys.path.insert(0, str(REPO))
 
 from waku.config import Settings, load_settings  # noqa: E402  (loads .env keys)
 from waku.ops.pricing import price_for  # noqa: E402
-from waku.ops.scoring import check_case, load_cases  # noqa: E402  (the ONE scorer)
+from waku.ops.scoring import check_case, load_cases, run_case  # noqa: E402  (the ONE scorer)
 
 DATASET = load_cases()
 
@@ -71,12 +71,10 @@ def run_one(provider: str, model: str, cases: list[dict], trials: int = 1) -> di
                                 home=home, apple_calendar=False)
             app = Waku(settings=settings)
             resolved_model = settings.model   # get_client filled the default
-            if "setup_fact" in case:
-                app.memory.facts.add(case["setup_fact"]["subject"], case["setup_fact"]["content"])
             t0 = time.perf_counter()
             try:
-                result = app.respond(case["input"])
-                ok, w = check_case(case, result.tool_calls)
+                result = run_case(app, case)
+                ok, w = check_case(case, result.tool_calls, result.reply)
                 iters_seen.append(result.iterations)
             except Exception as exc:  # a crashed turn is a failed trial, not a crashed shootout
                 ok, w = False, f"error: {str(exc)[:90]}"

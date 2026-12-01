@@ -113,6 +113,17 @@ def test_company_research_is_remembered_once_as_semantic_in_the_company_project(
     assert result.reply == f"{PREFACE}\n\nReport saved: Agent memory vendors, 2026-10-03."
 
 
+def test_t3_report_stays_in_the_thread_with_a_connected_waku_memory_bridge(tmp_path, monkeypatch):
+    bridge = _bridge(tmp_path)
+    app = _app(tmp_path, monkeypatch, [
+        response([text_block("CHAT")]), GATE, response([text_block(REPLY)]), COMPANY,
+    ], bridge)
+    app.open_project_session("acp-report", tmp_path)
+    result = app.respond("research agent memory vendors", repository=tmp_path, source="acp")
+    assert bridge.calls == []
+    assert result.reply == REPLY
+
+
 def test_the_chat_log_keeps_the_short_reply_and_the_card(tmp_path, monkeypatch):
     """A reopened thread (and the history waku.one reads) shows what the live
     chat showed: the short reply, with the card's data in meta."""

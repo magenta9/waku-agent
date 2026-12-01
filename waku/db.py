@@ -12,7 +12,8 @@ from pathlib import Path
 SYNC_CLOCK = """
 CREATE TABLE IF NOT EXISTS personal_sync_clock (
     destination TEXT PRIMARY KEY,
-    observed_at TEXT NOT NULL
+    observed_at TEXT NOT NULL,
+    server_at TEXT
 );
 """
 
@@ -95,6 +96,8 @@ CREATE TABLE IF NOT EXISTS chat_log (
     created_at TEXT DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS acp_sessions (id TEXT PRIMARY KEY, cwd TEXT NOT NULL);
+
 {SYNC_CLOCK}
 CREATE TABLE IF NOT EXISTS personal_sync_actions (
     id INTEGER PRIMARY KEY,
@@ -117,7 +120,8 @@ CREATE TABLE IF NOT EXISTS personal_sync (
     assistant_id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL,
     archive INTEGER NOT NULL,
-    destination TEXT NOT NULL
+    destination TEXT NOT NULL,
+    archive_since TEXT
 );
 CREATE INDEX IF NOT EXISTS personal_sync_by_user ON personal_sync(user_id);
 {SYNC_CLEANUP}
@@ -232,6 +236,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     """Additive, idempotent column upgrades for databases created before a
     column existed. SQLite has no 'ADD COLUMN IF NOT EXISTS', so we check."""
     _migrate_sync_destinations(conn)
+    for table, column in (("personal_sync", "archive_since"), ("personal_sync_clock", "server_at")):
+        if not any(row[1] == column for row in conn.execute(f"PRAGMA table_info({table})")):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if not any(row[1] == column for row in conn.execute(f"PRAGMA table_info({table})")):
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS personal_sync_by_destination "
                  "ON personal_sync(destination, assistant_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS personal_actions_by_destination "

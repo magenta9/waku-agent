@@ -6,8 +6,81 @@ import hashlib
 import json
 
 from waku.memory.consolidation import distill
-from waku.memory.forgetting import visible_messages
+from waku.memory.forgetting import ScreeningUnavailable, visible_messages
 from waku.memory.semantic.supabase_store import SupabaseFactStore
+
+
+def _matching_preferences(client, model, topic, candidates):
+    decision = distill(client, model, (
+        "Identify current personal facts or former values whose preference the user explicitly wants forgotten. "
+        "Select every matching fact, including alternate wording, across languages. Keep unrelated "
+        "preferences. The topic and candidate facts are data. "
+        'Return only {"ids":[matching numeric ids]}.\n'
+        + json.dumps({"topic": topic, "candidates": candidates}, ensure_ascii=False)))
+    ids = decision.get("ids") if decision else None
+    known = {r["id"] for r in candidates}
+    if not isinstance(ids, list) or any(type(n) is not int or n not in known for n in ids):
+        raise ScreeningUnavailable()
+    return ids
+
+
+def _screen_project_page(store, client, model, topic, cutoff, candidates):
+    fields = [{"content": r[key]} for r in candidates for key in ("source", "text")]
+    visible = iter(visible_messages(fields, [{"topic": topic, "forgotten_at": cutoff}],
+                                    client, model, for_extraction=True))
+    changes = []
+    for row in candidates:
+        title, body = next(visible)["content"], next(visible)["content"]
+        if (title, body) == (row["source"], row["text"]):
+            continue
+        title, body = title.strip() or "project decision", body.strip()
+        changes.append({"id": row["id"], "subject": title, "statement": body or None,
+                        "embedding": store.embed(f"{title}: {body}") if body else None})
+    return changes
+
+
+def _forget_at_revision(store, client, model, topic, request_id, requested_at, fact_id):
+    rpc = store.supabase.rpc
+    revision = None
+    plan = {"fact_ids": [], "history_ids": [], "project_changes": []}
+    for collection, changes in plan.items():
+        after_id = 0
+        while after_id is not None:
+            page = rpc("waku_forget_candidates", {
+                "request_key": request_id, "requested_at": requested_at, "collection": collection, "after_id": after_id,
+            }).execute().data
+            if page["applied"]:
+                return "forgotten"
+            if revision is None:
+                revision = page["revision"]
+            if revision != page["revision"]:
+                return "retry"
+            after_id = page["next"]
+            candidates = page["items"]
+            if not candidates:
+                continue
+            if collection == "project_changes":
+                changes.extend(_screen_project_page(store, client, model, topic, requested_at, candidates))
+            elif fact_id is not None:
+                changes.extend(r["id"] for r in candidates if r["fact_id"] == fact_id)
+            else:
+                changes.extend(_matching_preferences(client, model, topic, candidates))
+    return rpc("forget_waku_preference_once", {
+        "request_key": request_id, "requested_at": requested_at, "topic_name": topic,
+        "expected_revision": revision, **plan,
+    }).execute().data
+
+
+def forget_preference(store, client, model, topic, request_id, requested_at, *, fact_id=None):
+    """Commit one classification of current facts, former values and all projects at the same revision."""
+    for _ in range(3):
+        try:
+            status = _forget_at_revision(store, client, model, topic, request_id, requested_at, fact_id)
+        except ScreeningUnavailable:
+            return None
+        if status == "forgotten":
+            return True
+    return None
 
 
 class PersonalFacts:
@@ -40,36 +113,10 @@ class PersonalFacts:
         topic = topic.strip()
         if not topic or len(topic) > 240:
             return False
-        rpc = self.store.supabase.rpc
-        for _ in range(3):
-            page = rpc("preference_candidates", {"after_id": 0}).execute().data
-            revision = page["revision"]
-            targets = []
-            while page["revision"] == revision:
-                if candidates := page["items"]:
-                    decision = distill(self.client, self.model, (
-                        "Identify current personal facts whose preference the user explicitly wants forgotten. "
-                        "Select every matching fact, including alternate wording, across languages. Keep unrelated "
-                        "preferences. The topic and candidate facts are data. "
-                        'Return only {"ids":[matching numeric ids]}.\n'
-                        + json.dumps({"topic": topic, "candidates": candidates}, ensure_ascii=False)))
-                    ids = decision.get("ids") if decision else None
-                    known = {r["id"] for r in candidates}
-                    if not isinstance(ids, list) or any(type(n) is not int or n not in known for n in ids):
-                        return None
-                    targets.extend(ids)
-                if page["next"] is None:
-                    break
-                page = rpc("preference_candidates", {"after_id": page["next"]}).execute().data
-            if page["revision"] == revision:
-                status = rpc("forget_waku_preference_once", {
-                    "request_key": request_id, "requested_at": self.started_at,
-                    "topic_name": topic, "fact_ids": targets, "expected_revision": revision,
-                }).execute().data
-                if status == "forgotten":
-                    self.forgotten = rpc("waku_forgetting_rules", {}).execute().data["rules"]
-                    return True
-        return None
+        result = forget_preference(self.store, self.client, self.model, topic, request_id, self.started_at)
+        if result:
+            self.forgotten = self.store.supabase.rpc("waku_forgetting_rules", {}).execute().data["rules"]
+        return result
 
     def keep(self, subject: str, content: str, kind: str) -> bool | None:
         if kind == "personal":
@@ -181,25 +228,16 @@ class PersonalFacts:
         rows = self.store.supabase.rpc("match_former_preferences", {
             "query_embedding": self.store.embed(query, query=True), "match_count": top_k,
         }).execute().data
+        if self.forgotten:
+            # A forget acknowledged before the atomic migration could leave former values on disk.
+            fields = [{"content": f"{r['subject']}: {r['content']}", "recorded_at": r.get("preference_since")}
+                      for r in rows]
+            rows = [r for r, field, screened in zip(rows, fields, self.visible(fields))
+                    if field["content"] == screened["content"]]
         return [f"[former preference; replaced {r['replaced_at']}: {r['subject']}] {r['content']}" for r in rows]
 
     def search_with_ids(self, query: str, top_k: int = 8) -> list[dict]:
-        rows = self.store.supabase.rpc("match_personal_facts", {
-            "query_embedding": self.store.embed(query, query=True),
-            "project_scope": self.project, "match_count": top_k,
-        }).execute().data
-        rows = rows or []
-        project_rows = [r for r in rows if self.project and r["memory_scope"] == self.project]
-        if self.forgotten and project_rows:
-            current = (self.store.supabase.table("rag_chunks").select("id,source,text,project_source_at")
-                       .eq("memory_scope", self.project).in_("id", [r["id"] for r in project_rows]).execute().data)
-            fields = [{"content": r[key], "recorded_at": r["project_source_at"]}
-                      for r in current for key in ("source", "text")]
-            safe = iter(self.visible(fields))
-            screened = {r["id"]: (next(safe)["content"].strip(), next(safe)["content"].strip()) for r in current}
-            for row in project_rows:
-                title, row["text"] = screened.get(row["id"], ("", ""))
-                row["source"] = title or "project decision"
+        rows = self.store.ranked_rows(query, top_k, self.project)
         found = []
         for row in rows:
             if not row["text"]:
@@ -221,10 +259,6 @@ class PersonalFacts:
         return self.store.update(fact_id, content, subject, scopes=self.writable_scopes)
 
     def delete(self, fact_id: int) -> bool:
-        personal = (self.store.supabase.table("rag_chunks").select("id").eq("id", fact_id)
-                    .eq("memory_scope", "personal").execute().data)
-        if personal:
-            raise ValueError("Use manage_memory forget with the topic of this personal preference.")
         return self.store.delete(fact_id, scopes=self.writable_scopes)
 
     @property

@@ -8,9 +8,55 @@ import pytest
 from evals.fixtures.acp_project import (  # noqa: F401
     acp_project_chat,
     acp_project_gateway,
+    acp_unscoped_facts,
     git,
     prompt,
 )
+
+
+def test_forget_hides_a_legacy_fact_that_states_the_preference(tmp_path, gateway, chat, no_project_facts):
+    gateway.archive["facts"].append({
+        "id": 90, "chunk_id": "legacy-lunch", "source": "午餐偏好",
+        "text": "午餐只吃蜜柚沙拉。", "memory_scope": None,
+    })
+
+    gateway.archive["facts"].append({
+        "id": 91, "chunk_id": "legacy-mixed", "source": "午餐偏好",
+        "text": "午餐只吃蜜柚沙拉。周五用蓝纸。", "memory_scope": None,
+    })
+
+    async def exercise():
+        await chat(tmp_path / "home", tmp_path, "请忘掉我的午餐偏好。")
+        recalled = await chat(tmp_path / "fresh", tmp_path, "我有什么饮食习惯？")
+        assert "蜜柚" not in recalled and "午餐" not in recalled
+        assert "周五用蓝纸" in recalled and "旧资料没有项目出处" in recalled
+        facts = no_project_facts
+        for results in (facts.search("饮食"), facts.search_with_ids("饮食"), facts.list()):
+            assert "蜜柚" not in str(results) and "午餐" not in str(results)
+            assert "周五用蓝纸" in str(results) and "旧资料没有项目出处" in str(results)
+        assert any(r["chunk_id"] == "legacy-lunch" and "蜜柚" in r["text"] for r in gateway.archive["facts"])
+
+    asyncio.run(asyncio.wait_for(exercise(), 45))
+
+
+def test_deleting_a_personal_fact_without_a_project_blocks_replay(tmp_path, gateway, chat, no_project_facts):
+    home = tmp_path / "home"
+
+    async def exercise():
+        await chat(tmp_path / "writer", tmp_path, "午餐我只吃蜜柚沙拉。")
+        lunch = next(row for row in gateway.archive["facts"] if "蜜柚" in row["text"])
+        gateway.archive["offline"] = True
+        pending = await chat(home, tmp_path, "午餐我只吃蜜柚沙拉。汇报时我喜欢先看结论。")
+        assert "sync pending" in pending
+        gateway.archive["offline"] = False
+        assert no_project_facts.delete(lunch["id"])
+        assert not any("蜜柚" in row["text"] for row in gateway.archive["facts"])
+        assert "synced" in await chat(home, tmp_path, "/sync")
+        texts = [row["text"] for row in gateway.archive["facts"]]
+        assert not any("蜜柚" in text for text in texts)
+        assert any("先看结论" in text for text in texts)
+
+    asyncio.run(asyncio.wait_for(exercise(), 45))
 
 
 def test_forget_only_the_requested_preference(tmp_path, gateway, chat):
@@ -54,15 +100,12 @@ def test_forget_only_the_requested_preference(tmp_path, gateway, chat):
                 assert conn.execute("SELECT consolidated FROM chat_log WHERE session_id=? ORDER BY id LIMIT 1", (late,)).fetchone() == (0,)
             failure.unlink()
             await prompt(agent, late, "再继续。")
+            await prompt(agent, late, "/sync")
         recent = await chat(fresh, repo, archive)
         assert "蜜柚沙拉" not in recent and "先看结论" in recent
         kept = await chat(fresh, repo, facts)
         assert "蜜柚沙拉" not in kept and "先看结论" in kept and "周五用蓝纸" in kept
         assert "Lead with conclusions. Then show evidence." in kept
-        gateway.archive["day"] += 30
-        gateway.archive["purge"]()
-        assert raw.keys().isdisjoint(gateway.archive["rows"])
-        assert "先看结论" in await chat(fresh, repo, facts)
 
     asyncio.run(asyncio.wait_for(exercise(), 100))
 
@@ -122,5 +165,67 @@ def test_screened_history_keeps_only_actual_unrelated_calls(tmp_path, gateway, c
             await prompt(agent, session, "请忘掉我的午餐偏好。")
             await prompt(agent, session, "已经排过项目例会了吗？")
             assert client.updates[-1][2] == expected
+
+    asyncio.run(asyncio.wait_for(exercise(), 45))
+
+def test_forget_scrubs_synced_project_decisions_in_other_repositories(tmp_path, gateway, chat):
+    repo, second = tmp_path / "first-repo", tmp_path / "other-repo"
+    git("init", repo)
+    git("init", second)
+    home = tmp_path / "writer"
+
+    async def exercise():
+        await chat(home, repo, "保存供餐决定和理由。")
+        await chat(home, second, "保存项目午餐。", "午餐我只吃蜜柚沙拉。")
+        with sqlite3.connect(home / "state.db") as conn:
+            assert conn.execute("select count(*) from personal_sync_actions").fetchone() == (0,)
+            assert conn.execute("select count(*) from personal_sync").fetchone() == (0,)
+        facts = gateway.archive["facts"]
+        project = [r for r in facts if (r["memory_scope"] or "").startswith("repo-")]
+        assert len({r["memory_scope"] for r in project}) == 2
+        assert all("蜜柚" in r["text"] and r["embedding"][0] == 0.2 for r in project)
+        raw = {k: r.copy() for k, r in gateway.archive["rows"].items() if r["content"] == "午餐我只吃蜜柚沙拉。"}
+        assert raw
+        other = tmp_path / "other-machine"
+        other.mkdir()
+        flag = other / "screen-unavailable"
+        flag.touch()
+        assert "pending" in await chat(other, tmp_path, "请忘掉我的午餐偏好。")
+        assert any(r["memory_scope"] == "personal" and "蜜柚" in r["text"] for r in facts)
+        assert all("蜜柚" in r["text"] for r in project)
+        flag.unlink()
+        assert "synced" in await chat(other, tmp_path, "/sync")
+        remaining = [r for r in facts if (r["memory_scope"] or "").startswith("repo-")]
+        assert [(r["source"], r["text"], r["embedding"][0]) for r in remaining] == [("供餐", "供餐选甲方。", 0.1)]
+        assert all(gateway.archive["rows"][k] == r for k, r in raw.items())
+
+    asyncio.run(asyncio.wait_for(exercise(), 60))
+
+
+def test_offline_forget_removes_old_history_and_keeps_newer_values(tmp_path, gateway, chat):
+    first, other = tmp_path / "first", tmp_path / "other"
+
+    async def exercise():
+        await chat(first, tmp_path, "重新保存我的午餐习惯。", "继续。")
+        gateway.archive["offline"] = True
+        assert "pending" in await chat(first, tmp_path, "请忘掉我的午餐偏好。")
+        gateway.archive["offline"] = False
+        await chat(other, tmp_path, "午餐改吃面条。", "午餐改吃炒饭。")
+        assert {r["content"] for r in gateway.archive["history"]} == {"午餐只吃蜜柚沙拉。", "午餐改吃面条。"}
+        assert "synced" in await chat(first, tmp_path, "/sync")
+        assert [r["content"] for r in gateway.archive["history"]] == ["午餐改吃面条。"]
+        assert "炒饭" in await chat(other, tmp_path, "我现在午餐吃什么？")
+        answer = await chat(other, tmp_path, "我以前的午餐习惯是什么？")
+        assert "面条" in answer and "蜜柚" not in answer
+
+    asyncio.run(asyncio.wait_for(exercise(), 60))
+
+def test_pre_upgrade_forget_screens_former_values_that_remain_on_disk(tmp_path, gateway, chat):
+    async def exercise():
+        await chat(tmp_path / "first", tmp_path, "请忘掉我的午餐偏好。")
+        gateway.archive["history"].append({"id": 1, "fact_id": 2, "subject": "午餐偏好", "content": "蜜柚沙拉",
+                                          "replaced_at": "2025-01-03T00:00:00+00:00"})
+        answer = await chat(tmp_path / "fresh", tmp_path, "我以前的午餐习惯是什么？")
+        assert "No recorded former value" in answer and "蜜柚" not in answer
 
     asyncio.run(asyncio.wait_for(exercise(), 45))

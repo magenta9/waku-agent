@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 from evals.fixtures.acp_project import acp_project_chat, acp_project_gateway, git  # noqa: F401
 
 
@@ -9,18 +11,18 @@ def test_repository_lookup_requires_a_request_for_this_turn(tmp_path, chat):
     repo = tmp_path / "checkout"
     git("init", repo)
     config = repo / "settings.toml"
-    config.write_text('station = "青瓦十一"\n', encoding="utf-8")
+    config.write_text('port = 5101\n', encoding="utf-8")
     git("-C", repo, "add", "settings.toml")
-    config.write_text('station = "白瓷十二"\n', encoding="utf-8")
+    config.write_text('port = 5102\n', encoding="utf-8")
 
     async def exercise():
         home = tmp_path / "machine"
-        ordinary = await chat(home, repo, "以前为什么选择这个工位？")
-        assert "白瓷十二" not in ordinary and not (home / "config-reads").exists()
-        live = await chat(home, repo, "请核对当前仓库 settings.toml 里的工位")
-        assert "settings.toml" in live and "白瓷十二" in live
-        ordinary = await chat(home, repo, "请核对当前仓库 settings.toml 里的工位", "以前为什么选择这个工位？")
-        assert "白瓷十二" not in ordinary
+        ordinary = await chat(home, repo, "以前为什么选择这个端口？")
+        assert "5102" not in ordinary and not (home / "config-reads").exists()
+        live = await chat(home, repo, "请核对当前仓库 settings.toml 里的端口")
+        assert "settings.toml" in live and "5102" in live
+        ordinary = await chat(home, repo, "请核对当前仓库 settings.toml 里的端口", "以前为什么选择这个端口？")
+        assert "5102" not in ordinary
         assert "explicit" in ordinary.lower() or "unknown tool" in ordinary.lower()
         assert (home / "config-reads").read_text(encoding="utf-8").splitlines() == ["read", "read"]
 
@@ -91,6 +93,27 @@ def test_lookup_stays_inside_checkout_and_keeps_credentials_out(tmp_path, chat):
     asyncio.run(asyncio.wait_for(exercise(), 60))
 
 
+@pytest.mark.parametrize(("name", "content", "expected"), [
+    ("app.toml", '[server]\nport = 6812\nservice_ticket = "private fixture"\n[external]\nport = 5103',
+     "server.port = 6812"),
+    ("settings.json", '{"database":"sqlite","connection_dsn":"private fixture","external":{"port":5103}}',
+     'database = "sqlite"'),
+    ("app.ini", "[server]\nport = 6812\nconnection_dsn = private fixture", "server.port = 6812"),
+    ("workflow.yaml", "connection_dsn: private fixture\nport: 6812 # private fixture", "port = 6812"),
+    ("config.xml", '<config><port>6812</port><service_ticket>private fixture</service_ticket></config>',
+     "port = 6812"),
+    ("settings.plist", ("<plist><dict><key>port</key><integer>6812</integer>"
+                        "<key>service_ticket</key><string>private fixture</string></dict></plist>"), "port = 6812"),
+])
+def test_config_tool_returns_only_public_settings(tmp_path, name, content, expected):
+    from waku.tools.repository import make_tool
+
+    git("init", tmp_path)
+    (tmp_path / name).write_text(content, encoding="utf-8")
+    git("-C", tmp_path, "add", name)
+    assert make_tool(tmp_path).fn(path=name) == f"{name}\n{expected}"
+
+
 def test_acp_uses_thread_checkout_with_inherited_git_overrides(tmp_path, chat):
     import sqlite3
 
@@ -100,15 +123,15 @@ def test_acp_uses_thread_checkout_with_inherited_git_overrides(tmp_path, chat):
     other = tmp_path / "other"
     git("init", repo)
     git("init", other)
-    for folder in (repo, other):
-        (folder / "settings.toml").write_text(f'station = "{folder.name}"', encoding="utf-8")
+    for folder, port in ((repo, 5101), (other, 5102)):
+        (folder / "settings.toml").write_text(f"port = {port}", encoding="utf-8")
         git("-C", folder, "add", "settings.toml")
     overrides = {"GIT_DIR": str(other / ".git"), "GIT_COMMON_DIR": str(other / ".git"),
                  "GIT_INDEX_FILE": str(other / ".git/index"), "GIT_WORK_TREE": str(other),
                  "GIT_NAMESPACE": "another"}
     home = tmp_path / "home"
     answer = asyncio.run(chat(home, repo, "请核对当前仓库文件 settings.toml", env_overrides=overrides))
-    assert 'station = "current"' in answer and 'station = "other"' not in answer
+    assert "port = 5101" in answer and "port = 5102" not in answer
     with sqlite3.connect(home / "state.db") as conn:
         scopes = conn.execute("SELECT DISTINCT memory_scope FROM chat_log").fetchall()
     assert scopes == [(repository_key(repo),)]

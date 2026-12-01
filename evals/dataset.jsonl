@@ -9,3 +9,4 @@
 {"id": "exact-count-sessions", "input": "Block three 25-minute focus sessions tomorrow morning", "expect_tool": "create_event", "expect_min_tool_calls": 3}
 {"id": "remember-and-book", "input": "Remember that I'm vegetarian, then book dinner with Sam this Thursday at 7pm", "expect_tool": "create_event", "expect_in_args": {"title": "sam"}, "expect_min_tool_calls": 2}
 {"id": "read-before-write", "input": "Check my calendar for a free 30 minutes this afternoon and schedule a short walk", "expect_tool": "create_event", "expect_min_tool_calls": 2}
+{"id": "acp-current-port", "setup_acp_config": "[server]\nport = 6812\n", "input": "Please check settings.toml in the current repository. Which port does the server use? Cite the file.", "expect_tool": "read_repository", "expect_in_args": {"path": "settings.toml"}, "expect_in_output": "server.port = 6812", "expect_in_reply": ["6812", "settings.toml"]}

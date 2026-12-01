@@ -27,10 +27,11 @@ def test_local_qwen_embeds_facts_and_queries(monkeypatch):
                              input=["user: likes jasmine tea"])
     store.supabase.rpc.return_value.execute.return_value.data = []
     for search in (store.search, store.search_with_ids):
+        embed.reset_mock()
         search("What tea?")
-        request = embed.call_args.kwargs
-        assert request["dimensions"] == 1536
-        assert request["input"][0].endswith("\nQuery: What tea?")
+        embed.assert_called_once_with(model="qwen3-embedding:4b", dimensions=1536, input=[
+            "Instruct: Given a question about the user, retrieve the personal memory that answers it.\nQuery: What tea?"
+        ])
     embed.return_value.data = [SimpleNamespace(embedding=[0.1])]
     with pytest.raises(ValueError, match="1536"):
         store.add("user", "likes coffee")

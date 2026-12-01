@@ -13,21 +13,16 @@ Two tiers:
 
 from __future__ import annotations
 
-import json
 import os
-from pathlib import Path
 
 import pytest
 
 from evals.helpers import HAS_KEY, ScriptedClient, make_waku, response, text_block, tool_block
+from waku.ops import scoring
 
 RUN_LIVE_EVALS = os.getenv("WAKU_RUN_LIVE_EVALS") == "1"
 
-DATASET = [
-    json.loads(line)
-    for line in (Path(__file__).resolve().parents[1] / "dataset.jsonl").read_text(encoding="utf-8").splitlines()
-    if line.strip()
-]
+DATASET = scoring.load_cases()
 
 # ---------- offline tier: our plumbing is deterministic-testable without any model
 
@@ -102,6 +97,20 @@ def test_iteration_guardrail_stops_runaway_loop(tmp_path):
     assert result.iterations == 3 and "iteration limit" in result.reply
 
 
+def test_acp_dataset_case_reads_the_seeded_checkout(tmp_path):
+    case = next(c for c in DATASET if c["id"] == "acp-current-port")
+    client = ScriptedClient([
+        response([text_block("READ")]),
+        response([text_block('{"retrieve": false, "query": "", "reason": "config lookup"}')]),
+        response([tool_block("read_repository", {"path": "settings.toml"})], "tool_use"),
+        response([text_block("The server uses port 6812 (settings.toml).")]),
+    ])
+    app = make_waku(tmp_path / "home", client=client, semantic_store="sqlite")
+    result = scoring.run_case(app, case)
+    assert scoring.check_case(case, result.tool_calls, result.reply) == (True, "ok")
+    assert not scoring.check_case(case, result.tool_calls, "The server uses port 6812.")[0]
+
+
 # ---------- live tier: the actual model eval over the dataset
 
 
@@ -110,22 +119,6 @@ def test_iteration_guardrail_stops_runaway_loop(tmp_path):
 @pytest.mark.parametrize("case", DATASET, ids=[c["id"] for c in DATASET])
 def test_dataset_case(case, tmp_path):
     app = make_waku(tmp_path / "home")
-    if "setup_fact" in case:
-        app.memory.facts.add(case["setup_fact"]["subject"], case["setup_fact"]["content"])
-
-    result = app.respond(case["input"])
-    fired = [c["tool"] for c in result.tool_calls]
-
-    if case["expect_tool"] is None:
-        assert fired == [], f"expected no tools, model called {fired}"
-    else:
-        assert case["expect_tool"] in fired, f"expected {case['expect_tool']}, model called {fired}"
-        args = next(c["args"] for c in result.tool_calls if c["tool"] == case["expect_tool"])
-        for key, needle in case.get("expect_in_args", {}).items():
-            assert needle.lower() in str(args.get(key, "")).lower(), (
-                f"expected '{needle}' in args[{key}], got: {args.get(key)}"
-            )
-        # multi-tool cases (pokemon-team, worldcup-final): the loop must have
-        # actually looped, not satisfied one expectation and stopped
-        want = case.get("expect_min_tool_calls", 0)
-        assert len(fired) >= want, f"only {len(fired)} tool calls, wanted >= {want}"
+    result = scoring.run_case(app, case)
+    passed, reason = scoring.check_case(case, result.tool_calls, result.reply)
+    assert passed, reason

@@ -42,8 +42,8 @@ def test_correction_survives_replay_and_history_requires_a_request(tmp_path, cha
                 assert not conn.execute("SELECT 1 FROM chat_log WHERE session_id=? AND consolidated=0", (old,)).fetchone()
             delayed = (await agent.new_session(cwd=str(tmp_path), mcp_servers=[])).session_id
             with sqlite3.connect(home / "state.db") as conn:
-                conn.execute("INSERT INTO chat_log(role,content,session_id,memory_scope,created_at) "
-                             "VALUES ('user',?,?,'personal','2020-01-01 00:00:00')", ("我平时默认使用英文回复。", delayed))
+                conn.execute("INSERT INTO chat_log(role,content,session_id,memory_scope,created_at,memory_destination) "
+                             "VALUES ('user',?,?,'personal','2020-01-01 00:00:00',?)", ("我平时默认使用英文回复。", delayed, gateway.endpoint))
             await prompt(agent, delayed, "请继续。")
         for installation in (home, fresh):
             reply = await chat(installation, tmp_path, current)

@@ -51,7 +51,22 @@ class SupabaseFactStore:
             self.client = openai.OpenAI()
         self.embed_model = self.ollama_model or env_or("OPENAI_EMBED_MODEL", "text-embedding-3-small")
         self.top_k = settings.retrieval_top_k
-        self.personal_memory = bool(getattr(settings, "personal_memory", False))
+        self._scoped_schema = bool(getattr(settings, "personal_memory", False))
+
+    @property
+    def scoped_schema(self) -> bool:
+        if self._scoped_schema:
+            return True
+        from postgrest.exceptions import APIError
+
+        try:
+            self.supabase.table("rag_chunks").select("memory_scope").limit(0).execute()
+        except APIError as error:
+            if error.code == "42703":
+                return False
+            raise
+        self._scoped_schema = True
+        return True
 
     def embed(self, text: str, *, query: bool = False) -> list[float]:
         if not self.ollama_model:
@@ -79,7 +94,7 @@ class SupabaseFactStore:
 
     def ranked_rows(self, query: str, top_k: int, project: str | None = None) -> list[dict]:
         embedding = self.embed(query, query=True)
-        if self.personal_memory:
+        if self.scoped_schema:
             rows = self.supabase.rpc("match_personal_facts", {
                 "query_embedding": embedding, "project_scope": project, "match_count": top_k,
             }).execute().data or []
@@ -145,10 +160,10 @@ class SupabaseFactStore:
         return "id" if isinstance(fact_id, int) or str(fact_id).isdigit() else "chunk_id"
 
     def list(self, limit: int = 200) -> list[dict]:
-        columns = "id, source, text, created_at" + (", memory_scope" if self.personal_memory else "")
+        columns = "id, source, text, created_at" + (", memory_scope" if self.scoped_schema else "")
         query = self.supabase.table("rag_chunks").select(columns).order("id", desc=True)
         rows = self._visible(query, ()).limit(limit).execute().data or []
-        if self.personal_memory:
+        if self.scoped_schema:
             rows = self._screen_historical(rows)
         return [
             {"id": r["id"], "subject": r["source"], "content": r["text"],
@@ -165,7 +180,7 @@ class SupabaseFactStore:
         has it — silently requiring them to re-run a migration is a worse trade
         than an extra select on a query that already paid for an embedding."""
         ranked = self.ranked_rows(query, top_k)
-        if self.personal_memory:
+        if self.scoped_schema:
             return [{"id": r["id"], "subject": r["source"], "content": r["text"]} for r in ranked]
         chunk_ids = [r["chunk_id"] for r in ranked]
         if not chunk_ids:
@@ -186,7 +201,7 @@ class SupabaseFactStore:
         ]
 
     def _visible(self, query, scopes: tuple[str, ...]):
-        if self.personal_memory:
+        if self.scoped_schema:
             allowed = ",".join(scopes or ("personal",))
             return query.or_(f"memory_scope.is.null,memory_scope.in.({allowed})")
         return query
@@ -203,7 +218,7 @@ class SupabaseFactStore:
         the new one not at all — the silent-wrong-answer failure this whole
         file is a reaction to."""
         column = self._column_for(fact_id)
-        columns = "id,source,memory_scope" if self.personal_memory else "source"
+        columns = "id,source,memory_scope" if self.scoped_schema else "source"
         lookup = self.supabase.table("rag_chunks").select(columns).eq(column, fact_id)
         current = self._visible(lookup, scopes).execute()
         if not current.data:
@@ -211,7 +226,7 @@ class SupabaseFactStore:
         row = current.data[0]
         new_subject = (subject or row["source"]).lower().strip()
         embedding = self.embed(f"{new_subject}: {content}")
-        if self.personal_memory and row["memory_scope"] not in (None, "personal"):
+        if self.scoped_schema and row["memory_scope"] not in (None, "personal"):
             return self.supabase.rpc("edit_waku_project_decision", {
                 "fact_id": row["id"], "project_key": row["memory_scope"], "prior_subject": None if subject else row["source"],
                 "subject": new_subject, "statement": content, "embedding": embedding,
@@ -219,7 +234,7 @@ class SupabaseFactStore:
         change = self.supabase.table("rag_chunks").update({
             "source": new_subject, "text": content, "embedding": embedding,
         }).eq(column, fact_id)
-        if self.personal_memory:
+        if self.scoped_schema:
             change = self._same_scope(change, current.data[0])
             if not subject:
                 change = change.eq("source", current.data[0]["source"])
@@ -236,7 +251,7 @@ class SupabaseFactStore:
         column = self._column_for(fact_id)
         table = self.supabase.table("rag_chunks")
         change = table.delete().eq(column, fact_id)
-        if self.personal_memory:
+        if self.scoped_schema:
             lookup = table.select("id,source,memory_scope").eq(column, fact_id)
             found = self._visible(lookup, scopes).execute().data
             if not found:

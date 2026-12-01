@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from evals.fixtures.acp_project import Client
+
 SCRIPTED_GATEWAY = """
 import os
 from pathlib import Path
@@ -30,14 +32,6 @@ def factory():
         messages=SimpleNamespace(create=answer)), semantic_store='sqlite', consolidate_every=999)
 serve(factory)
 """
-
-
-class Client:
-    def __init__(self):
-        self.updates = []
-
-    async def session_update(self, session_id, update, **kwargs):
-        self.updates.append((session_id, update.session_update, update.content.text))
 
 
 def test_missing_acp_extra_explains_how_to_install_it(tmp_path):
@@ -100,3 +94,20 @@ def test_waku_threads_resume_without_sharing_working_history(tmp_path):
             assert "查日历" in reply and "茉莉" not in reply
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=40))
+
+
+def test_cancel_during_session_open_preserves_retention_preview():
+    from threading import Event
+    from unittest.mock import Mock
+
+    pytest.importorskip("acp")
+    from waku.gateway.acp import TurnCancelled, WakuAgent
+
+    cancel = Event()
+    waku = Mock()
+    waku.open_project_session.side_effect = lambda *args: cancel.set()
+    agent = WakuAgent(lambda: waku, None, None)
+    agent.active["thread"] = Path.cwd()
+    with pytest.raises(TurnCancelled):
+        agent._respond("thread", "/retention confirm ticket", cancel)
+    waku.respond.assert_not_called()

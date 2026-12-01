@@ -418,5 +418,77 @@ def test_active_threads_do_not_consume_the_background_batch_limit(tmp_path, monk
                          (str(number), session))
         conn.commit()
         memory = SimpleNamespace(conn=conn, facts=SimpleNamespace(destination="db"), transcripts=None)
-        sync.drain(memory, SimpleNamespace(available=True), active_sessions=("busy",))
+        sync.drain(memory, SimpleNamespace(available=True), active_sessions=lambda: ("busy",))
     assert delivered == [("action", "idle"), ("exchange", "idle")]
+
+def test_offline_resave_after_acknowledged_forget_survives_reconnection(tmp_path, gateway, chat):
+    home = tmp_path / "writer"
+
+    async def exercise():
+        await chat(home, tmp_path, "重新保存我的午餐习惯。")
+        await chat(home, tmp_path, "请忘掉我的午餐偏好。")
+        assert all("蜜柚" not in row["text"] for row in gateway.archive["facts"])
+        gateway.archive["offline"] = True
+        assert "pending" in await chat(home, tmp_path, "重新保存我的午餐习惯。")
+        gateway.archive["offline"] = False
+        for _ in range(2):
+            assert "synced" in await chat(home, tmp_path, "/sync")
+        assert "蜜柚" in await chat(tmp_path / "fresh", tmp_path, "我有什么饮食习惯？")
+        assert sum("蜜柚" in row["text"] for row in gateway.archive["facts"]) == 1
+
+    asyncio.run(asyncio.wait_for(exercise(), 60))
+
+
+def test_repeatedly_unresolved_saves_do_not_starve_a_forget_or_another_save(tmp_path, monkeypatch):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from waku.db import connect
+    from waku.memory import sync
+
+    done = []
+    with closing(connect(tmp_path)) as conn:
+        for n in range(34):
+            operation = "forget" if n == 32 else "personal"
+            conn.execute("INSERT INTO personal_sync_actions(request_id,destination,session_id,scope,operation,"
+                         "subject,content,observed_at,trusted) VALUES(?,'db','thread','personal',?,'topic','','now',1)",
+                         (str(n), operation))
+        conn.commit()
+
+        def classify(memory, personal, row):
+            if int(row["request_id"]) < 32:
+                return None
+            done.append(row["request_id"])
+            with conn:
+                conn.execute("DELETE FROM personal_sync_actions WHERE id=?", (row["id"],))
+            return True
+
+        monkeypatch.setattr(sync, "apply_action", classify)
+        memory = SimpleNamespace(conn=conn, facts=SimpleNamespace(destination="db"), transcripts=None)
+        for _ in range(2):
+            sync.drain(memory, SimpleNamespace(available=True))
+        assert done == ["32", "33"]
+        assert sync.action_count(memory) == 32
+
+def test_background_sync_respects_forget_from_busy_thread_or_unknown_destination(tmp_path, monkeypatch):
+    from contextlib import closing
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from waku.db import connect
+    from waku.memory import sync
+
+    apply = Mock()
+    monkeypatch.setattr(sync, "apply_action", apply)
+    with closing(connect(tmp_path)) as conn:
+        for operation, session in (("personal", "idle"), ("forget", "busy")):
+            conn.execute("INSERT INTO personal_sync_actions(request_id,destination,session_id,scope,operation,"
+                         "subject,content,observed_at,trusted) VALUES(?,'db',?,'personal',?,'topic','','now',1)",
+                         (operation, session, operation))
+        conn.commit()
+        memory = SimpleNamespace(conn=conn, facts=SimpleNamespace(destination="db"), transcripts=None)
+        for destination in ("db", ""):
+            with conn:
+                conn.execute("UPDATE personal_sync_actions SET destination=? WHERE operation='forget'", (destination,))
+            sync.drain(memory, SimpleNamespace(available=True), active_sessions=lambda: {"busy"})
+            apply.assert_not_called()

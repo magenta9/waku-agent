@@ -15,10 +15,10 @@ def test_local_qwen_embeds_facts_and_queries(monkeypatch):
     monkeypatch.setenv("SUPABASE_SERVICE_KEY", "test")
     monkeypatch.setenv("WAKU_OLLAMA_EMBED_MODEL", "qwen3-embedding:4b")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setitem(sys.modules, "supabase", SimpleNamespace(create_client=Mock()))
+    monkeypatch.setitem(sys.modules, "supabase", SimpleNamespace(create_client=Mock(), ClientOptions=Mock()))
     constructor = Mock()
     monkeypatch.setattr(openai, "OpenAI", constructor)
-    store = SupabaseFactStore(SimpleNamespace(retrieval_top_k=4))
+    store = SupabaseFactStore(SimpleNamespace(retrieval_top_k=4, personal_memory=True))
     constructor.assert_called_once_with(base_url="http://127.0.0.1:11434/v1", api_key="ollama")
     embed = constructor.return_value.embeddings.create
     embed.return_value.data = [SimpleNamespace(embedding=[0.1] * 1536)]

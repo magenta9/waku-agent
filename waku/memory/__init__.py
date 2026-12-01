@@ -104,11 +104,7 @@ class Memory:
         personal.pending_forget = pending_forget
         personal.archive_since = personal.started_at
         if personal.available:
-            with self.conn:
-                self.conn.execute(
-                    "INSERT INTO personal_sync_clock(destination,observed_at,server_at) VALUES (?1,?2,?2) "
-                    "ON CONFLICT(destination) DO UPDATE SET observed_at=max(observed_at,excluded.observed_at), "
-                    "server_at=excluded.server_at", (self.facts.destination, personal.started_at))
+            sync.record_contact(self.conn, self.facts.destination, personal.started_at)
         else:
             from datetime import datetime, timedelta
 
@@ -129,15 +125,12 @@ class Memory:
         from waku.memory import sync
 
         if self.settings.personal_memory and self.settings.semantic_store == "supabase":
-            row = self.conn.execute("SELECT a.session_id,a.memory_scope FROM personal_sync q JOIN chat_log a "
-                                    "ON a.id=q.assistant_id WHERE q.destination=? ORDER BY q.assistant_id LIMIT 1",
-                                    (self.facts.destination,)).fetchone()
-            if not row:
-                row = self.conn.execute("SELECT session_id,scope AS memory_scope FROM personal_sync_actions "
-                                        "WHERE destination=? ORDER BY id LIMIT 1", (self.facts.destination,)).fetchone()
-            if row:
-                project = None if row["memory_scope"] == "personal" else row["memory_scope"]
-                sync.drain(self, self.personal_session(project, row["session_id"]), stopped=stopped, active_sessions=active_sessions)
+            destination = self.facts.destination
+            pending = self.conn.execute("SELECT 1 FROM personal_sync WHERE destination=? UNION ALL "
+                                        "SELECT 1 FROM personal_sync_actions WHERE destination=? LIMIT 1",
+                                        (destination, destination)).fetchone()
+            if pending:
+                sync.drain(self, self.personal_session(None, None), stopped=stopped, active_sessions=active_sessions)
 
     @staticmethod
     def _make_fact_store(conn, settings, client=None):
@@ -217,19 +210,20 @@ class Memory:
         observed = self.personal.started_at if self.personal else None
         offline_order = None
         if self.personal and not self.personal.trusted_time:
-            offline_order, observed = observed, None
+            offline_order, observed = observed, self.personal.archive_since
+        destination = self.facts.destination if self.personal else None
         recorded = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f" if scope else "%Y-%m-%d %H:%M:%S")
         user = self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, memory_scope, created_at, preference_observed_at, offline_order_at) "
-            "VALUES ('user', ?, ?, ?, ?, ?, ?, ?)",
-            (user_message, session_id, source, scope, recorded, observed, offline_order),
+            "INSERT INTO chat_log (role, content, session_id, source, memory_scope, memory_destination, created_at, preference_observed_at, offline_order_at) "
+            "VALUES ('user', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_message, session_id, source, scope, destination, recorded, observed, offline_order),
         )
         # meta (gate/latency/iterations/tools) rides on the assistant row so a
         # reopened thread can render the full turn card, not just the text.
         row = self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope, created_at, preference_observed_at, offline_order_at) "
-            "VALUES ('assistant', ?, ?, ?, ?, ?, ?, ?, ?)",
-            (reply, session_id, source, _json.dumps(meta) if meta else None, scope, recorded, observed, offline_order),
+            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope, memory_destination, created_at, preference_observed_at, offline_order_at) "
+            "VALUES ('assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (reply, session_id, source, _json.dumps(meta) if meta else None, scope, destination, recorded, observed, offline_order),
         )
         if source == "acp" and self.personal:
             self.conn.execute("INSERT INTO personal_sync(assistant_id,user_id,archive,destination,archive_since) VALUES(?,?,?,?,?)",
@@ -247,13 +241,32 @@ class Memory:
         self.conn.commit()
 
     # ---- sessions (for the dashboard's chat history + "New chat")
+    def visible_soul(self, soul: str) -> str:
+        """Apply this database's forgets to local learned rules in every chat gateway."""
+        from waku.memory import sync
+        from waku.memory.semantic.personal import PersonalFacts
+
+        if not self.facts.scoped_schema:
+            return soul
+        base, _, learned = soul.partition("## Learned rules")
+        if sync.pending_forget(self):
+            return base
+        view = self.personal or PersonalFacts(self.facts, None, None, self.client, self.settings.small_model)
+        if not view.available:
+            return base
+        if not view.forgotten:
+            return soul
+        safe = view.visible([{"content": learned}])[0]["content"]
+        return base + ("## Learned rules" + safe if safe.strip() else "")
+
     def visible_history(self, session_id: str, limit: int) -> list[dict]:
         import json
 
         from waku.memory import tool_note
 
         rows = self.conn.execute("SELECT role,content,meta,preference_observed_at AS recorded_at FROM chat_log "
-                                 "WHERE session_id=? ORDER BY id DESC LIMIT ?", (session_id, limit)).fetchall()
+                                 "WHERE session_id=? AND memory_destination=? ORDER BY id DESC LIMIT ?",
+                                 (session_id, self.facts.destination, limit)).fetchall()
         history = [dict(r) for r in reversed(rows)]
         notes = []
         for index, row in enumerate(history):
@@ -281,8 +294,9 @@ class Memory:
         """The (user, assistant) exchanges of one past session, in order — used
         to reload working memory when the user switches back to a conversation."""
         rows = self.conn.execute(
-            "SELECT role, content FROM chat_log WHERE session_id = ? ORDER BY id",
-            (session_id,),
+            "SELECT role, content FROM chat_log WHERE session_id = ? AND memory_destination IS ? "
+            "AND (memory_scope IS NULL OR memory_destination IS NOT NULL) ORDER BY id",
+            (session_id, self.facts.destination if self.personal else None),
         ).fetchall()
         pairs, pending = [], None
         for r in rows:

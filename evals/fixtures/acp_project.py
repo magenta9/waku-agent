@@ -15,7 +15,13 @@ from uuid import uuid4
 
 import pytest
 
-from evals.deterministic.test_acp_gateway import Client
+
+class Client:
+    def __init__(self):
+        self.updates = []
+
+    async def session_update(self, session_id, update, **kwargs):
+        self.updates.append((session_id, update.session_update, update.content.text))
 
 PEER = Path(__file__).resolve().parent / "personal_acp_peer.py"
 
@@ -137,6 +143,14 @@ def remote(archive):
             return result
 
         def do_GET(self):
+            if archive.get("legacy_schema") and parse_qs(urlsplit(self.path).query).get("select") == ["memory_scope"]:
+                body = json.dumps({"code": "42703", "message": "column memory_scope does not exist",
+                                   "details": None, "hint": None}).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/hold-save":
                 archive["save_started"].set()
                 self.reply(archive["resume_save"].wait(25))
@@ -263,7 +277,11 @@ def remote(archive):
             elif path == "/rest/v1/rpc/match_former_preferences":
                 self.reply([dict(r, preference_since=r.get("since")) for r in preferences["history"]])
             elif path == "/rest/v1/rpc/configure_transcript_retention":
-                self.reply(retention(body))
+                result = retention(body)
+                if body["operation"] == "confirm" and "confirmed" in archive:
+                    archive["confirmed"].set()
+                    archive["release_confirmation"].wait(10)
+                self.reply(result)
             elif path == "/rest/v1/rpc/match_project_passages":
                 archive["calls"].append("transcripts")
                 selected = [r for r in archive["rows"].values()

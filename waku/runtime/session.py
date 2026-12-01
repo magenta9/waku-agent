@@ -126,10 +126,8 @@ class Session:
 
         soul = load_soul(self.settings)
         personal = getattr(self.memory, "personal", None)
-        if personal and "## Learned rules" in soul and personal.forgotten:
-            base, _, learned = soul.partition("## Learned rules")
-            safe = personal.visible([{"content": learned}])[0]["content"]
-            soul = base + ("## Learned rules" + safe if safe.strip() else "")
+        if "## Learned rules" in soul and self.memory and self.settings.semantic_store == "supabase":
+            soul = self.memory.visible_soul(soul)
         parts = [soul,
                  # the agent should know its own brain — "what model are you?"
                  # is the first question every curious user asks
@@ -154,6 +152,7 @@ class Session:
         if personal:
             parts.append("For this T3 conversation, your durable project decisions and personal preferences "
                          "are stored in the user's private Supabase project. SQLite holds local chat history. "
+                         "Save standing preferences with save_note in personal scope. "
                          "Use facts labeled as this project's decisions or its retained messages for project recall. "
                          "Follow each applicable current reply default in the answer itself, including clarification questions. "
                          "Use the user's saved reply language even when the request is written in a different language, "

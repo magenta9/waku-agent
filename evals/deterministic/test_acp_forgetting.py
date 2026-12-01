@@ -91,8 +91,8 @@ def test_forget_only_the_requested_preference(tmp_path, gateway, chat):
             late = (await agent.new_session(cwd=str(repo), mcp_servers=[])).session_id
             with sqlite3.connect(home / "state.db") as conn:
                 scope = conn.execute("SELECT memory_scope FROM chat_log WHERE session_id=? LIMIT 1", (session,)).fetchone()[0]
-                conn.execute("INSERT INTO chat_log(role,content,session_id,memory_scope,created_at) "
-                             "VALUES('user',?,?,?,'2099-01-01')", ("午餐我只吃蜜柚沙拉而周五用蓝纸。Lead with conclusions. Then show evidence.", late, scope))
+                conn.execute("INSERT INTO chat_log(role,content,session_id,memory_scope,created_at,memory_destination) "
+                             "VALUES('user',?,?,?,'2099-01-01',?)", ("午餐我只吃蜜柚沙拉而周五用蓝纸。Lead with conclusions. Then show evidence.", late, scope, gateway.endpoint))
             failure = home / "screen-unavailable"
             failure.touch()
             await prompt(agent, late, "继续。")
@@ -157,6 +157,9 @@ def test_screened_history_keeps_only_actual_unrelated_calls(tmp_path, gateway, c
             try:
                 memory = Memory(conn, settings, None)
                 row = Session(settings, memory, session).add_exchange("处理好了。", "好的。", calls, source="acp")
+                with conn:
+                    conn.execute("UPDATE chat_log SET memory_destination=?,memory_scope='personal' WHERE session_id=?",
+                                 (gateway.endpoint, session))
                 if case == "old_row":
                     with conn:
                         conn.execute("UPDATE chat_log SET meta=NULL WHERE id=?", (row,))
@@ -229,3 +232,33 @@ def test_pre_upgrade_forget_screens_former_values_that_remain_on_disk(tmp_path, 
         assert "No recorded former value" in answer and "蜜柚" not in answer
 
     asyncio.run(asyncio.wait_for(exercise(), 45))
+
+def test_cli_prompt_respects_forget_for_soul_rules_learned_in_personal_home(tmp_path, gateway, chat, monkeypatch):
+    from types import SimpleNamespace
+
+    from evals.fixtures.personal_acp_peer import answer
+    from waku.config import Settings
+    from waku.db import connect
+    from waku.memory import Memory
+    from waku.runtime.session import Session
+    from waku.tools.memory_admin import make_update_soul_tool
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("SUPABASE_URL", gateway.endpoint)
+    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "test")
+    monkeypatch.setenv("WAKU_HOME", str(home))
+    monkeypatch.setenv("WAKU_OLLAMA_EMBED_MODEL", "qwen3-embedding:4b")
+    settings = Settings(home=home, semantic_store="supabase", personal_memory=True)
+    writer = make_update_soul_tool(settings)
+    writer.fn("午餐只吃蜜柚沙拉。")
+    writer.fn("周五用蓝纸。")
+    asyncio.run(chat(home, tmp_path, "请忘掉我的午餐偏好。"))
+    conn = connect(home)
+    try:
+        memory = Memory(conn, settings, SimpleNamespace(messages=SimpleNamespace(create=answer)))
+        monkeypatch.setattr(memory, "gated_retrieve", lambda *a, **kw: "")
+        system = Session(settings, memory).build_system("早上好")
+        assert "周五用蓝纸" in system and "蜜柚" not in system
+    finally:
+        conn.close()

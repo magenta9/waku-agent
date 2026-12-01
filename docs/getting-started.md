@@ -191,7 +191,8 @@ work after a restart. If an older installation queued work before Waku tracked
 its destination, verify the original Supabase URL and enter
 `/sync bind <original Supabase URL>` to release those entries to that project.
 
-Each pending exchange belongs to its original Supabase project. Waku keeps
+Each pending exchange and its model-visible history belong to the original Supabase project.
+After upgrading, older messages whose destination is unknown remain available in the T3 thread display. Waku keeps
 long-term decisions even if their source messages expire before reconnection.
 Waku dates a recovered transcript from its server observation or the last
 known contact with Supabase before that exchange. Without either timestamp,
@@ -217,7 +218,8 @@ count for approval. Extending the period takes effect immediately. Use
 In a Waku thread, ask “Why did we choose this database?” to recall a decision.
 Ask “Check settings.toml in this repository. Which port does the server use?”
 to read the current working tree, including local edits to tracked files.
-Waku cites the path it reads. For configuration files it shows selected
+Waku can identify tracked source and prose files by path. Their bodies stay on disk.
+For configuration files it shows selected
 settings, including ports, token limits and database engines. For YAML it reads
 simple top-level settings at the start of the file. Switch to a coding agent
 in T3 to edit a file or run a project command.

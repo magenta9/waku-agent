@@ -31,6 +31,14 @@ def load_cases() -> list[dict]:
     return [json.loads(line) for line in lines if line.strip()]
 
 
+def benchmark_settings(**options):
+    """Keep every benchmark trial's facts and source messages in its temporary home."""
+    from waku.config import Settings
+
+    return Settings(semantic_store="sqlite", episodic_store="sqlite", personal_memory=False,
+                    transcript_archive=False, **options)
+
+
 def run_case(app, case: dict, **turn_options):
     """Run a battery prompt in the same gateway context as its user."""
     if "setup_fact" in case:

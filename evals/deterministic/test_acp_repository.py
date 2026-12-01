@@ -45,7 +45,7 @@ def test_waku_hands_project_edits_and_commands_back_to_t3(tmp_path, chat):
             assert config.read_text(encoding="utf-8") == "port = 5100" and not marker.exists()
         tools = (await chat(home, repo, "有哪些日常工具")).split(",")
         assert "search_web" in tools and "list_events" in tools
-        assert {"delegate_task", "terminal", "read_repository"}.isdisjoint(tools)
+        assert {"delegate_task", "terminal", "read_repository", "update_soul"}.isdisjoint(tools)
 
     asyncio.run(asyncio.wait_for(exercise(), 45))
 
@@ -53,7 +53,7 @@ def test_waku_hands_project_edits_and_commands_back_to_t3(tmp_path, chat):
 def test_lookup_stays_inside_checkout_and_keeps_credentials_out(tmp_path, chat):
     repo = tmp_path / "repo"
     git("init", repo)
-    files = {".github/workflows/ci.yml": "name: 青瓷验收", "ordinary.yml": "refresh_token: |\n  fixture-private-value",
+    files = {".github/workflows/ci.yml": "name: fixture-private-value", "ordinary.yml": "refresh_token: |\n  fixture-private-value",
              ".env": "TOKEN=fixture-private-value", "sub/target.txt": "tracked",
              "settings.xml": "<settings><password>fixture-private-value</password></settings>",
              "properties.xml": '<property name="api.token" value="fixture-private-value"/>',
@@ -81,7 +81,7 @@ def test_lookup_stays_inside_checkout_and_keeps_credentials_out(tmp_path, chat):
         for name in files:
             answer = await chat(tmp_path / "home", repo, "请核对当前仓库文件 " + name)
             if "ci.yml" in name:
-                assert name in answer and "青瓷验收" in answer
+                assert name in answer and "Workflow name is configured." in answer
             if name == "limits.toml":
                 assert "port = 6812" in answer
             if name == "deep.xml":
@@ -91,6 +91,17 @@ def test_lookup_stays_inside_checkout_and_keeps_credentials_out(tmp_path, chat):
             assert "fixture-private-value" not in answer
 
     asyncio.run(asyncio.wait_for(exercise(), 60))
+
+
+def test_source_and_prose_lookup_never_returns_arbitrary_literals(tmp_path):
+    from waku.tools.repository import make_tool
+
+    git("init", tmp_path)
+    tool = make_tool(tmp_path)
+    for name in ("client.py", "README.md"):
+        (tmp_path / name).write_text("ordinary-looking-private-fixture", encoding="utf-8")
+        git("-C", tmp_path, "add", name)
+        assert tool.fn(path=name) == f"{name} is tracked. Source and prose contents are private."
 
 
 @pytest.mark.parametrize(("name", "content", "expected"), [

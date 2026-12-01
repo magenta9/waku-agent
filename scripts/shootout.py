@@ -33,9 +33,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from waku.config import Settings, load_settings  # noqa: E402  (loads .env keys)
+from waku.config import load_settings  # noqa: E402  (loads .env keys)
 from waku.ops.pricing import price_for  # noqa: E402
-from waku.ops.scoring import check_case, load_cases, run_case  # noqa: E402  (the ONE scorer)
+from waku.ops.scoring import (  # noqa: E402  (the ONE scorer)
+    benchmark_settings,
+    check_case,
+    load_cases,
+    run_case,
+)
 
 DATASET = load_cases()
 
@@ -67,7 +72,7 @@ def run_one(provider: str, model: str, cases: list[dict], trials: int = 1) -> di
         hits, lat, iters_seen, tin, tout, cost, why = 0, [], [], 0, 0, 0.0, "ok"
         for _ in range(trials):
             home = Path(tempfile.mkdtemp(prefix=f"shootout-{provider}-"))
-            settings = Settings(provider=provider, model=model, small_model="",
+            settings = benchmark_settings(provider=provider, model=model, small_model="",
                                 home=home, apple_calendar=False)
             app = Waku(settings=settings)
             resolved_model = settings.model   # get_client filled the default

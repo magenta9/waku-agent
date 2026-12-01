@@ -613,8 +613,8 @@ shows those instead. A proxy that does not know the turn leaves the estimate.
   `waku/key_locations.py` reports those places to the setup page and to
   `waku connections`, as paths and yes or no, never a value.
 
-Waku records pending personal memory writes in the same SQLite
-transaction as the local exchange. A background worker in `waku/memory/sync.py`
+Waku queues each personal exchange in the SQLite transaction that records the conversation.
+Explicit saves and forget requests enter a separate transaction during the tool call. A background worker in `waku/memory/sync.py`
 uses its own SQLite connection to retry work for the original Supabase project.
 ACP session registration and replay live in `waku/runtime/acp_sessions.py`.
 Recovery uses the original source time for expiry and the same identifiers

@@ -102,7 +102,8 @@ def test_no_project_write_checks_scope_at_mutation(gateway, no_project_facts, op
     assert legacy in gateway.archive["facts"] and legacy["text"] == original
 
 
-def test_existing_supabase_setup_keeps_its_original_lookup(tmp_path, chat):
+def test_existing_supabase_setup_keeps_its_original_lookup(tmp_path, gateway, chat):
+    gateway.archive["legacy_schema"] = True
     old_mode = asyncio.run(chat(tmp_path / "ordinary", tmp_path, "以前的记录是什么？", personal=False))
     assert "[旧事实]" in old_mode
 
@@ -227,3 +228,46 @@ def test_edit_of_project_decision_survives_an_earlier_offline_forget(gateway, no
     assert status == "forgotten"
     found = no_project_facts.ranked_rows("午餐", 8, project)
     assert any(r["id"] == 8 and r["text"] == new_text for r in found)
+
+def test_switching_destination_keeps_old_decisions_out_of_new_extractions(tmp_path, gateway):
+    from evals.fixtures.acp_project import remote
+
+    home, folder = tmp_path / "home", tmp_path / "checkout"
+    git("init", folder)
+    other = {"rows": {}, "calls": [], "embedded": [], "day": 0, "days": 30}
+
+    async def exercise():
+        async with gateway(home, folder) as (agent, _):
+            thread = (await agent.new_session(cwd=str(folder), mcp_servers=[])).session_id
+            await prompt(agent, thread, "限流时怎么处理比较好？")
+        with remote(other) as url:
+            async with gateway(home, folder, env_overrides={"SUPABASE_URL": url}) as (agent, _):
+                await agent.load_session(session_id=thread, cwd=str(folder), mcp_servers=[])
+                await prompt(agent, thread, "好，就按推荐方案做。")
+                await prompt(agent, thread, "/sync")
+            assert other["rows"]
+            assert all("HTTP 429" not in row["text"] for row in other["facts"])
+
+    asyncio.run(asyncio.wait_for(exercise(), 45))
+
+
+def test_scoped_database_protects_projects_with_personal_mode_disabled(tmp_path, gateway, no_project_facts):
+    from dataclasses import replace
+
+    from waku.memory.semantic.supabase_store import SupabaseFactStore
+
+    facts = gateway.archive["facts"]
+    for i in (2, 3):
+        facts.append({"id": i, "chunk_id": f"project-{i}", "memory_scope": f"repo-{i}",
+                      "source": "project decision", "text": f"private decision {i}"})
+    ordinary = SupabaseFactStore(replace(no_project_facts.settings, personal_memory=False))
+    ordinary.embed = no_project_facts.embed
+    gateway.archive["legacy_schema"] = True
+    assert ordinary.list()
+    gateway.archive["legacy_schema"] = False
+    assert ordinary.search("query") and ordinary.list() and ordinary.search_with_ids("query")
+    assert "private decision" not in str((ordinary.search("query"), ordinary.list(), ordinary.search_with_ids("query")))
+    for i in (2, 3):
+        assert not ordinary.update(i, "changed")
+        assert not ordinary.delete(i)
+    assert len(facts) == 3

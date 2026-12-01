@@ -129,3 +129,30 @@ def test_repeated_request_uses_a_fresh_preview(tmp_path, chat, gateway, full_wid
         assert current != previous and gateway.archive["pending"]["ticket"] == current
 
     asyncio.run(exercise())
+
+
+def test_cancel_after_retention_confirmation_returns_the_committed_result(tmp_path, gateway):
+    from threading import Event
+
+    from acp.schema import TextContentBlock
+
+    from evals.fixtures.acp_project import prompt
+
+    async def exercise():
+        async with gateway(tmp_path / "home", tmp_path) as (agent, client):
+            session = (await agent.new_session(cwd=str(tmp_path), mcp_servers=[])).session_id
+            await prompt(agent, session, "/retention 7")
+            ticket = gateway.archive["pending"]["ticket"]
+            confirmed, release = Event(), Event()
+            gateway.archive.update(confirmed=confirmed, release_confirmation=release)
+            turn = asyncio.create_task(agent.prompt(session_id=session, prompt=[
+                TextContentBlock(text=f"/retention confirm {ticket}")]))
+            try:
+                assert await asyncio.to_thread(confirmed.wait, 8)
+                await agent.cancel(session_id=session)
+            finally:
+                release.set()
+            assert (await turn).stop_reason == "end_turn"
+            assert "7 days" in client.updates[-1][2] and gateway.archive["days"] == 7
+
+    asyncio.run(asyncio.wait_for(exercise(), 30))

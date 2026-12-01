@@ -95,17 +95,14 @@ _SECRET_VALUE = re.compile(
 MASK = "***"
 
 
-def credential_key(name: str) -> bool:
-    return bool(_SECRET_KEY.search(re.sub(r"[^A-Za-z]", "", name)))
-
-
 def redact(value):
     """A copy of `value` with every secret-named key's value and every
     key-shaped string replaced by `***`. Lists and dicts are walked."""
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
-            out[k] = MASK if credential_key(str(k)) and v not in (None, "") else redact(v)
+            key = re.sub(r"[^A-Za-z]", "", str(k))
+            out[k] = MASK if _SECRET_KEY.search(key) and v not in (None, "") else redact(v)
         return out
     if isinstance(value, list | tuple):
         return [redact(v) for v in value]

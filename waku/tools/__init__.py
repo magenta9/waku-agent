@@ -168,7 +168,7 @@ def build_registry(conn: sqlite3.Connection, settings: Settings, memory=None,
     return registry
 
 
-def acp_tools(registered: ToolRegistry, folder: Path | None) -> ToolRegistry:
+def acp_tools(registered: ToolRegistry, folder: Path | None, *, personal: bool = False) -> ToolRegistry:
     """A T3 conversation cannot dispatch a coding agent, shell or filesystem connector."""
     from waku.tools import repository
 
@@ -179,6 +179,8 @@ def acp_tools(registered: ToolRegistry, folder: Path | None) -> ToolRegistry:
         for name in ("save_note", "manage_memory", "create_event", "list_events", "send_message",
                      "schedule_task", "list_waiting", "cancel_waiting", "update_soul", "create_skill", "search_web",
                      "read_apple_calendar", "read_apple_mail", "create_reminder", "create_note", "connector_status"):
+            if personal and name == "update_soul":
+                continue
             tool = registered.get(name)
             if tool and not tool.mcp:
                 tools.register(tool)

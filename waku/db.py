@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS chat_log (
     consolidated INTEGER DEFAULT 0,
     session_id TEXT DEFAULT 'default',
     memory_scope TEXT,
+    memory_destination TEXT,
     preference_observed_at TEXT,
     offline_order_at TEXT,
     created_at TEXT DEFAULT (datetime('now'))
@@ -109,7 +110,9 @@ CREATE TABLE IF NOT EXISTS personal_sync_actions (
     subject TEXT NOT NULL,
     content TEXT NOT NULL,
     observed_at TEXT NOT NULL,
-    trusted INTEGER NOT NULL
+    trusted INTEGER NOT NULL,
+    screening_since TEXT,
+    last_attempt TEXT
 );
 CREATE TABLE IF NOT EXISTS personal_distillations (
     first_id INTEGER PRIMARY KEY,
@@ -121,7 +124,8 @@ CREATE TABLE IF NOT EXISTS personal_sync (
     user_id INTEGER NOT NULL,
     archive INTEGER NOT NULL,
     destination TEXT NOT NULL,
-    archive_since TEXT
+    archive_since TEXT,
+    last_attempt TEXT
 );
 CREATE INDEX IF NOT EXISTS personal_sync_by_user ON personal_sync(user_id);
 {SYNC_CLEANUP}
@@ -236,7 +240,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     """Additive, idempotent column upgrades for databases created before a
     column existed. SQLite has no 'ADD COLUMN IF NOT EXISTS', so we check."""
     _migrate_sync_destinations(conn)
-    for table, column in (("personal_sync", "archive_since"), ("personal_sync_clock", "server_at")):
+    for table, column in (("personal_sync", "archive_since"), ("personal_sync_clock", "server_at"),
+                          ("personal_sync_actions", "screening_since"), ("personal_sync_actions", "last_attempt"),
+                          ("personal_sync", "last_attempt")):
         if not any(row[1] == column for row in conn.execute(f"PRAGMA table_info({table})")):
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -257,6 +263,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 conn.execute("BEGIN IMMEDIATE")
                 if not any(r[1] == column for r in conn.execute("PRAGMA table_info(chat_log)")):
                     conn.execute(f"ALTER TABLE chat_log ADD COLUMN {column} TEXT")
+    if "memory_destination" not in cols:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not any(r[1] == "memory_destination" for r in conn.execute("PRAGMA table_info(chat_log)")):
+                conn.execute("ALTER TABLE chat_log ADD COLUMN memory_destination TEXT")
+                for key in ("user_id", "assistant_id"):
+                    conn.execute(f"UPDATE chat_log SET memory_destination=q.destination FROM personal_sync q "
+                                 f"WHERE chat_log.id=q.{key} AND q.destination<>''")
     conn.execute("CREATE INDEX IF NOT EXISTS chat_log_pending_scope "
                  "ON chat_log(memory_scope, id) WHERE consolidated = 0")
     if "source" not in cols:

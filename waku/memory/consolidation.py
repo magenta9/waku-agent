@@ -223,12 +223,11 @@ def _additional_project_facts(facts, rows, personal, client, model):
 
 
 def _keep_personal(conn, client, model, personal, through_id=None) -> list[dict]:
-    binding = (personal.session_id, personal.scope)
+    binding = (personal.session_id, personal.scope, personal.store.destination)
     rows = conn.execute(
-        "SELECT id, role, content, meta, created_at, preference_observed_at, offline_order_at FROM chat_log WHERE session_id = ? AND memory_scope = ? "
-        "AND consolidated = 0 AND NOT EXISTS (SELECT 1 FROM personal_sync q WHERE "
-        "(q.user_id=chat_log.id OR q.assistant_id=chat_log.id) AND q.destination<>?) ORDER BY id LIMIT 16",
-        (*binding, personal.store.destination),
+        "SELECT id, role, content, meta, created_at, preference_observed_at, offline_order_at FROM chat_log "
+        "WHERE session_id=? AND memory_scope=? AND memory_destination=? AND consolidated=0 ORDER BY id LIMIT 16",
+        binding,
     ).fetchall()
     if not rows or (through_id is not None and rows[0]["id"] > through_id):
         return []
@@ -239,7 +238,7 @@ def _keep_personal(conn, client, model, personal, through_id=None) -> list[dict]
         rows = [row for row in rows if row["id"] <= through_id]
     earlier = conn.execute(
         "SELECT role, content, created_at, preference_observed_at FROM chat_log WHERE session_id = ? AND memory_scope = ? "
-        "AND id < ? ORDER BY id DESC LIMIT 6", (*binding, rows[0]["id"]),
+        "AND memory_destination=? AND id < ? ORDER BY id DESC LIMIT 6", (*binding, rows[0]["id"]),
     ).fetchall()
 
     def message(row):
@@ -254,6 +253,10 @@ def _keep_personal(conn, client, model, personal, through_id=None) -> list[dict]
         m["content"] = m["content"][-2000:]
     pending = personal.visible(pending, for_extraction=True)
     users = {r["id"]: r for r in rows if r["role"] == "user"}
+    def preference_source(fact):
+        source = fact.get("source_id", next(iter(users)) if len(users) == 1 else None)
+        return source if type(source) is int and source in users else None
+
     prompt = (
         "You distill only decisions or preferences the USER states or confirms in new_messages. "
         "Use earlier_context only to resolve references, including a new user confirmation of "
@@ -276,11 +279,8 @@ def _keep_personal(conn, client, model, personal, through_id=None) -> list[dict]
         return []
     if not cached:
         facts = _additional_project_facts(slot_gate.keep(facts), rows, personal, client, model)
-        for fact in facts:
-            if fact["scope"] == "personal":
-                source = fact.get("source_id", next(iter(users)) if len(users) == 1 else None)
-                if type(source) is not int or source not in users:
-                    return []
+        if any(f["scope"] == "personal" and preference_source(f) is None for f in facts):
+            return []
         # Persist model output before the first remote write. An acknowledgement can be lost after a successful insert.
         with conn:
             conn.execute("INSERT OR IGNORE INTO personal_distillations SELECT id,?,? FROM chat_log "
@@ -293,8 +293,8 @@ def _keep_personal(conn, client, model, personal, through_id=None) -> list[dict]
     by_source = {}
     for fact in facts:
         if fact["scope"] == "personal":
-            source = fact.get("source_id", next(iter(users)) if len(users) == 1 else None)
-            if type(source) is not int or source not in users:
+            source = preference_source(fact)
+            if source is None:
                 return []
             by_source.setdefault(source, []).append(fact)
         else:
@@ -309,10 +309,10 @@ def _keep_personal(conn, client, model, personal, through_id=None) -> list[dict]
                      "memory_id": None, "sent": None})
     for source in sorted(by_source):
         trusted = users[source]["preference_observed_at"]
-        observed = datetime.fromisoformat(trusted or users[source]["offline_order_at"] or users[source]["created_at"])
+        observed = datetime.fromisoformat(users[source]["offline_order_at"] or trusted or users[source]["created_at"])
         if observed.tzinfo is None:
             observed = observed.replace(tzinfo=UTC)
-        if not personal.keep_preferences(by_source[source], source, observed.isoformat(), client, trusted_time=bool(trusted)):
+        if not personal.keep_preferences(by_source[source], source, observed.isoformat(), client, screening_at=trusted):
             return []
     conn.execute("DELETE FROM personal_distillations WHERE first_id=?", (rows[0]["id"],))
     _acknowledge(conn, rows)

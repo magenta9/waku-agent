@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event
 from uuid import uuid4
 
 try:
@@ -26,11 +26,10 @@ class TurnCancelled(Exception):
 
 
 class WakuAgent:
-    def __init__(self, factory, sessions, worker, wake_retry):
+    def __init__(self, factory, sessions, worker):
         self.factory = factory
         self.sessions = sessions
         self.worker = worker
-        self.wake_retry = wake_retry
         self.waku = None
         self.active = {}
         self.turns = {}
@@ -71,14 +70,20 @@ class WakuAgent:
         return schema.LoadSessionResponse()
 
     def _respond(self, session_id, text, cancelled):
+        command_started = False
+
         def observe(kind, event):
-            if cancelled.is_set():
+            nonlocal command_started
+            if not command_started and cancelled.is_set():
                 raise TurnCancelled
+            if kind == "memory_command":
+                command_started = True
 
         observe(None, None)
         if self.waku is None:
             self.waku = self.factory()
         self.waku.open_project_session(session_id, self.active[session_id])
+        observe(None, None)
         return self.waku.respond(text, source="acp", observer=observe, repository=self.active[session_id]).reply
 
     async def prompt(self, session_id, prompt, **kwargs):
@@ -96,9 +101,8 @@ class WakuAgent:
         cancelled = self.turns[session_id] = Event()
         try:
             loop = asyncio.get_running_loop()
-            reply = await loop.run_in_executor(self.worker, self._respond, session_id, text, cancelled)
-            if cancelled.is_set():
-                return schema.PromptResponse(stop_reason="cancelled")
+            with self.sessions.turn(session_id, text):
+                reply = await loop.run_in_executor(self.worker, self._respond, session_id, text, cancelled)
             await self.client.session_update(
                 session_id=session_id, update=schema.AgentMessageChunk(content=schema.TextContentBlock(text=reply)),
             )
@@ -111,8 +115,6 @@ class WakuAgent:
             raise acp.RequestError.internal_error({"reason": "Waku could not complete this turn"}) from None
         finally:
             self.turns.pop(session_id, None)
-            if text.split()[:1] != ["/sync"]:
-                self.wake_retry()
 
     async def cancel(self, session_id, **kwargs):
         if session_id in self.turns:
@@ -128,9 +130,6 @@ class WakuAgent:
 
 def serve(factory, *, retry_interval=30, retry_client=None):
     from waku.config import load_settings
-    from waku.db import connect
-    from waku.loop.models import get_client
-    from waku.memory.sync import retry_in_background
     from waku.runtime.acp_sessions import AcpSessions
 
     async def run():
@@ -138,23 +137,16 @@ def serve(factory, *, retry_interval=30, retry_client=None):
         settings = load_settings()
         with (
             redirect_stdout(sys.stderr),
-            closing(connect(settings.ensure_home())) as conn,
+            AcpSessions.open(settings, retry_interval, retry_client) as sessions,
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="waku-acp") as worker,
         ):
-            stopped, wake = Event(), Event()
-            agent = WakuAgent(factory, AcpSessions(conn), worker, wake.set)
-            retry = Thread(name="waku-memory-retry", target=retry_in_background,
-                           args=(settings, retry_interval, stopped, wake, retry_client or get_client, agent.turns))
-            retry.start()
+            agent = WakuAgent(factory, sessions, worker)
             try:
                 await acp.run_agent(agent, input_stream=writer, output_stream=reader)
             finally:
-                stopped.set()
-                wake.set()
                 for event in agent.turns.values():
                     event.set()
                 await asyncio.get_running_loop().run_in_executor(worker, agent.close)
-                await asyncio.to_thread(retry.join)
 
     asyncio.run(run())
 

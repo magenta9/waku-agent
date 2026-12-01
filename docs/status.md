@@ -101,8 +101,8 @@ Additionally, and worth stating because people ask:
 
 ## Open questions
 
-1. **Where the memory pillar ends and Waku Memory begins.** This repo's memory
-   is local, single-machine, and yours. Waku Memory is the same memory across
+1. **Where the memory pillar ends and Waku Memory begins.** Waku keeps memory on one machine by default. Personal T3 installations can share
+   preferences and project decisions through a dedicated Supabase project. Waku Memory is the same memory across
    several agents, and it is a paid hosted service. Both are true and the
    README does not yet say either plainly, so a reader has to work out the
    difference alone. Hosted waku (`hosted/`, spec 001) adds a third case: a

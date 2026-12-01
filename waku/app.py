@@ -209,6 +209,8 @@ class Waku:
             sync_status = personal is not None and command[:1] == ["/sync"]
             if personal and personal.pending_forget and not sync_status:
                 personal.available = False
+            if personal and command[:1] in (["/sync"], ["/retention"]):
+                notify("memory_command", {"command": command[0]})
             if sync_status:
                 result = LoopResult(reply=sync.sync_command(self.memory, personal, command))
             elif repository is not None and user_message.split(maxsplit=1)[:1] == ["/retention"]:
@@ -233,7 +235,7 @@ class Waku:
                 if intent == "CODE":
                     result = LoopResult(reply=handoff)
                 else:
-                    tools = acp_tools(self.tools, repository if intent == "READ" else None)
+                    tools = acp_tools(self.tools, repository if intent == "READ" else None, personal=personal is not None)
                     result = self._run_full_turn(user_message, notify, stream, tools=tools, rule=lookup.TURN_RULE,
                                                  recall_transcripts=intent == "CHAT" and bool(self.memory.transcripts))
             elif self.settings.graph_workflows:

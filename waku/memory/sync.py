@@ -23,15 +23,25 @@ def remote_access(personal):
         personal.available = False
 
 
+def record_contact(conn, destination, observed_at):
+    with conn:
+        conn.execute("INSERT INTO personal_sync_clock(destination,observed_at,server_at) VALUES (?1,?2,?2) "
+                     "ON CONFLICT(destination) DO UPDATE SET observed_at=max(observed_at,excluded.observed_at), "
+                     "server_at=max(coalesce(server_at,excluded.server_at),excluded.server_at)", (destination, observed_at))
+
+
 def apply_action(memory, personal, row):
     scoped = copy(personal)
     scoped.session_id = row["session_id"]
     scoped.project = None if row["scope"] == "personal" else row["scope"]
     scoped.started_at = row["observed_at"]
     scoped.trusted_time = bool(row["trusted"])
+    scoped.archive_since = row["screening_since"]
     if row["operation"] == "forget":
         applied = scoped.forget(row["subject"], request_id=row["request_id"])
         personal.forgotten = scoped.forgotten
+        if applied:
+            record_contact(memory.conn, row["destination"], scoped.archive_since)
         if applied is None:
             personal.available = False
     else:
@@ -53,9 +63,10 @@ def write_action(memory, operation, subject, content=""):
     observed = personal.started_at
     with conn:
         conn.execute("INSERT INTO personal_sync_actions(request_id,destination,session_id,scope,operation,"
-                     "subject,content,observed_at,trusted) VALUES(?,?,?,?,?,?,?,?,?)",
+                     "subject,content,observed_at,trusted,screening_since) VALUES(?,?,?,?,?,?,?,?,?,?)",
                      (request_id, memory.facts.destination, personal.session_id, personal.scope,
-                      operation, subject, content, observed, personal.trusted_time))
+                      operation, subject, content, observed, personal.trusted_time,
+                      observed if personal.trusted_time else personal.archive_since))
     if operation == "project":
         personal.saved_project_decisions.append({"subject": subject, "content": content})
     if personal.available:
@@ -83,9 +94,9 @@ def bind_original(memory, destination):
     conn = memory.conn
     with conn:
         # Older installations may also lack a stored project scope. Such turns have personal scope only.
-        conn.execute("UPDATE chat_log SET memory_scope='personal' WHERE memory_scope IS NULL AND id IN ("
-                     "SELECT user_id FROM personal_sync WHERE destination='' UNION ALL "
-                     "SELECT assistant_id FROM personal_sync WHERE destination='')")
+        conn.execute("UPDATE chat_log SET memory_scope=coalesce(memory_scope,'personal'), memory_destination=? "
+                     "WHERE id IN (SELECT user_id FROM personal_sync WHERE destination='' UNION ALL "
+                     "SELECT assistant_id FROM personal_sync WHERE destination='')", (destination,))
         for table in ("personal_sync", "personal_sync_actions"):
             conn.execute(f"UPDATE {table} SET destination=? WHERE destination=''", (destination,))
         conn.execute("INSERT INTO personal_sync_clock(destination,observed_at) SELECT ?,observed_at "
@@ -177,32 +188,41 @@ def finish_turn(memory, personal, row_id, notify):
             _deliver_exchange(memory, personal, row, current=True, notify=notify)
 
 
-def drain(memory, personal, *, stopped=None, active_sessions=()):
+def drain(memory, personal, *, stopped=None, active_sessions=frozenset):
     conn = memory.conn
     dest = memory.facts.destination
-    busy = tuple(active_sessions)
+    busy = tuple(active_sessions())
     slots = ",".join("?" for _ in busy)
     actions = conn.execute("SELECT * FROM personal_sync_actions WHERE destination=? "
-                           f"AND session_id NOT IN ({slots}) ORDER BY id LIMIT 32", (dest, *busy))
+                           f"AND session_id NOT IN ({slots}) ORDER BY (operation='forget') DESC,last_attempt,id LIMIT 32", (dest, *busy))
     for action in actions.fetchall():
-        if action["session_id"] in active_sessions:
+        if action["session_id"] in active_sessions():
             continue
         if not personal.available or (stopped and stopped.is_set()):
             return
+        if action["operation"] != "forget" and pending_forget(memory):
+            personal.available = False
+            return
         with remote_access(personal):
-            apply_action(memory, personal, action)
+            if apply_action(memory, personal, action) is None:
+                with conn:
+                    conn.execute("UPDATE personal_sync_actions SET last_attempt=strftime('%Y-%m-%d %H:%M:%f','now') "
+                                 "WHERE request_id=?", (action["request_id"],))
     if pending_forget(memory):
         personal.available = False
         return
     pending = conn.execute(_EXCHANGES + f"AND a.session_id NOT IN ({slots}) "
-                           "AND (a.consolidated=0 OR (q.archive=1 AND ?)) ORDER BY q.assistant_id LIMIT 32",
+                           "AND (a.consolidated=0 OR (q.archive=1 AND ?)) ORDER BY q.last_attempt,q.assistant_id LIMIT 32",
                            (dest, *busy, memory.transcripts is not None)).fetchall()
     for row in pending:
-        if row["session_id"] in active_sessions:
+        if row["session_id"] in active_sessions():
             continue
         if not personal.available or (stopped and stopped.is_set()):
             return
         _deliver_exchange(memory, personal, row)
+        with conn:
+            conn.execute("UPDATE personal_sync SET last_attempt=strftime('%Y-%m-%d %H:%M:%f','now') "
+                         "WHERE assistant_id=?", (row["assistant_id"],))
     with conn:
         conn.execute("DELETE FROM personal_sync WHERE destination=? AND archive=0 AND EXISTS "
                      "(SELECT 1 FROM chat_log WHERE id=assistant_id AND consolidated=1)", (dest,))

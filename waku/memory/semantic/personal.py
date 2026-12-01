@@ -10,6 +10,11 @@ from waku.memory.forgetting import ScreeningUnavailable, visible_messages
 from waku.memory.semantic.supabase_store import SupabaseFactStore
 
 
+def _fact_key(scope, subject, content):
+    identity = json.dumps([scope, subject, content], ensure_ascii=False)
+    return "fact-" + hashlib.sha256(identity.encode()).hexdigest()
+
+
 def _matching_preferences(client, model, topic, candidates):
     decision = distill(client, model, (
         "Identify current personal facts or former values whose preference the user explicitly wants forgotten. "
@@ -115,22 +120,25 @@ class PersonalFacts:
             return False
         result = forget_preference(self.store, self.client, self.model, topic, request_id, self.started_at)
         if result:
-            self.forgotten = self.store.supabase.rpc("waku_forgetting_rules", {}).execute().data["rules"]
+            context = self.store.supabase.rpc("waku_forgetting_rules", {}).execute().data
+            self.forgotten = context["rules"]
+            self.archive_since = context["observed_at"]
         return result
 
     def keep(self, subject: str, content: str, kind: str) -> bool | None:
+        screening_at = self.started_at if self.trusted_time else self.archive_since
         if kind == "personal":
-            return self.keep_preferences([{"subject": subject, "content": content}], observed_at=self.started_at, trusted_time=self.trusted_time)
+            return self.keep_preferences([{"subject": subject, "content": content}],
+                                         observed_at=self.started_at, screening_at=screening_at)
         if kind != "project":
             return False
-        return self.keep_project(subject, content, self.started_at if self.trusted_time else None)
+        return self.keep_project(subject, content, screening_at)
 
     def keep_project(self, subject: str, content: str, observed_at: str | None) -> bool | None:
         if not self.project:
             return False
         subject, content = subject.lower().strip(), content.strip()
-        identity = json.dumps([self.project, subject, content], ensure_ascii=False)
-        chunk_id = "fact-" + hashlib.sha256(identity.encode()).hexdigest()
+        chunk_id = _fact_key(self.project, subject, content)
         rpc = self.store.supabase.rpc
         for _ in range(3):
             context = rpc("waku_forgetting_rules", {}).execute().data
@@ -169,15 +177,14 @@ class PersonalFacts:
         return {"matches": sorted(set(matches)), "same": same, "reply_default": default}
 
     def keep_preferences(self, facts: list[dict], source_row: int | None = None,
-                         observed_at: str | None = None, client=None, *, trusted_time=True) -> bool | None:
+                         observed_at: str | None = None, client=None, *, screening_at) -> bool | None:
         if not facts:
             return True
         prepared = []
         for fact in facts:
             subject, content = fact["subject"].lower().strip(), fact["content"].strip()
-            identity = json.dumps(["personal", subject, content], ensure_ascii=False)
             prepared.append({"subject": subject, "content": content,
-                             "chunk_id": "fact-" + hashlib.sha256(identity.encode()).hexdigest(),
+                             "chunk_id": _fact_key("personal", subject, content),
                              "embedding": self.store.embed(f"{subject}: {content}")})
         for _ in range(3):
             rpc = self.store.supabase.rpc
@@ -187,7 +194,7 @@ class PersonalFacts:
             if observed_at:
                 # A forget can commit while a different installation is distilling an old exchange.
                 rules = rpc("waku_forgetting_rules", {}).execute().data["rules"]
-                checks = [{"content": item["subject"] + ": " + item["content"], "recorded_at": observed_at if trusted_time else None}
+                checks = [{"content": item["subject"] + ": " + item["content"], "recorded_at": screening_at}
                           for item in prepared]
                 visible = visible_messages(checks, rules, client or self.client, self.model, for_extraction=True)
                 eligible = [item for item, check, result in zip(prepared, checks, visible)

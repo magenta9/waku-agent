@@ -35,6 +35,32 @@ begin
     end if;
 end
 $$;
+do $$
+declare
+    result jsonb;
+    ticket uuid;
+    vec extensions.vector := array_fill(0.1::real, array[1536])::extensions.vector;
+    records jsonb := jsonb_build_array(jsonb_build_object('subject','format','content','plain text',
+        'chunk_id','rpc-format','embedding',vec::text,'reply_default',true,'matches','[]'::jsonb,'same','[]'::jsonb));
+    revision bigint;
+begin
+    result := public.configure_transcript_retention('set',3);
+    assert result->>'state'='preview' and (result->>'messages')::int=1;
+    ticket := (result->>'ticket')::uuid;
+    insert into public.waku_transcript_passages(exchange_id,role,part,recorded_at,content,embedding)
+        values ('stale-count','user',0,now()-interval '5 days','fixture',vec);
+    result := public.configure_transcript_retention('confirm',null,ticket);
+    assert result->>'state'='preview' and (result->>'messages')::int=2;
+    assert public.configure_transcript_retention('confirm',null,ticket)->>'state'='stale';
+    assert public.configure_transcript_retention('confirm',null,(result->>'ticket')::uuid)->>'state'='applied';
+    perform public.restore_waku_passages(jsonb_build_array(jsonb_build_object('exchange_id','expired-restore',
+        'role','user','part',0,'content','fixture','embedding',vec::text)),now()-interval '5 days');
+    assert not exists(select from public.waku_transcript_passages where exchange_id='expired-restore');
+    select s.revision into revision from public.waku_preference_state s where singleton;
+    assert public.apply_waku_preferences(records,revision,'rpc-case',2,now())='applied';
+    assert public.apply_waku_preferences(records,revision,'rpc-case',1,now()-interval '1 day')='replayed';
+    assert (select count(*)=1 from public.rag_chunks where chunk_id='rpc-format');
+end $$;
 rollback;
 
 begin;

@@ -47,7 +47,6 @@ def compare_stream(message: str, specs: list, emit, judge: bool = False,
     from concurrent.futures import ThreadPoolExecutor
 
     from waku.app import Waku
-    from waku.config import Settings
 
     if not message or not specs:
         emit("done", {"error": "message and models required"})
@@ -96,7 +95,7 @@ def compare_stream(message: str, specs: list, emit, judge: bool = False,
             # (gate, memory, tools), not a bypass. pi runs on this card's model.
             # apple_calendar defaults OFF (isolation), opt-in per race — when on,
             # EACH model writes its own event to the real 'Waku' calendar.
-            settings = Settings(
+            settings = scoring.benchmark_settings(
                 provider=provider,
                 model=model,
                 small_model="",

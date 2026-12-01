@@ -110,6 +110,120 @@ Telegram bot too.
 **Check:** send a message from the chat dock and watch the Overview diagram
 light up as it flows through the harness.
 
+### Chat in T3 Code on macOS
+
+Install the ACP extra alongside the extras you use for memory. For example,
+`uv sync --extra acp --extra supabase` installs the local T3 gateway and the
+Supabase client in this checkout. Set your model and API key in
+`~/.waku/.env`, or in `$WAKU_HOME/.env` if you set `WAKU_HOME`. The
+`waku-acp` command starts in Waku's home. If you configured MiniMax in
+the checkout's `.env`, copy its model settings and key into the home file
+so T3 can use them from any project.
+
+In T3 Code's provider settings, add an ACP provider named Waku. Choose
+**Local command** and enter the absolute path to `.venv/bin/waku-acp` in
+this checkout. Leave the arguments empty. Select Waku in the main chat and
+send your message. Returning to a thread restores its own recent conversation.
+
+### Recall a decision on another Mac
+
+Use a dedicated Supabase project for personal memory. In its SQL editor, apply
+the following migrations in order. On an existing private Waku project, start
+at the first migration you have not applied. Each script runs once.
+
+1. [Create the private fact store](../sql/init_personal_memory.sql) on a new project.
+2. [Add project scopes](../sql/scope_personal_facts.sql). Existing facts keep their content and have an unknown project.
+3. [Create the transcript archive and expiry job](../sql/project_transcripts.sql).
+4. [Add the transcript retention policy](../sql/transcript_retention.sql).
+5. [Track preference corrections](../sql/preference_corrections.sql).
+6. [Enable selective forgetting](../sql/forget_personal_preference.sql).
+7. [Enable offline recovery](../sql/restore_personal_transcripts.sql).
+8. [Apply forgetting to preference history and saved project decisions](../sql/atomic_preference_forgetting.sql).
+
+On each Mac, set `WAKU_SEMANTIC_STORE=supabase`, `WAKU_PERSONAL_MEMORY=1`,
+`SUPABASE_URL` and `SUPABASE_SERVICE_KEY` in Waku's home configuration.
+For local embeddings, run `ollama pull qwen3-embedding:4b` and set
+`WAKU_OLLAMA_EMBED_MODEL=qwen3-embedding:4b`.
+
+Tell Waku what you decided in a repository and why. In a new T3 thread on
+the other Mac, open a clone with the same Git origin and ask for the reason.
+Branches and linked worktrees share decisions. A fork with a different origin
+has its own decisions. Waku follows local clone paths to the source repository.
+Without an origin, reinstalling Waku on the same machine preserves access
+through the original Git directory. Set a shared Git origin to recall decisions
+on a different machine or on a filesystem that lacks directory creation times.
+Personal preferences can be recalled in any folder. Tell Waku when a preference changes.
+For example, if you switch your default reply language from English to Chinese, new
+threads and installations use Chinese. Ask what you preferred before to recall the
+previous value. Waku can explain a change only when it has evidence for it.
+
+Ask Waku to forget a preference, such as your usual lunch. It removes matching
+personal facts and former values up to the time covered by the request. A later
+preference survives. Waku also removes the forgotten details from saved project
+decisions and keeps the remaining decision searchable. It keeps the topic and time of your
+request so older conversations cannot teach it the preference again. Waku
+can still use unrelated parts of those messages. Archived originals expire on
+their normal schedule. T3 retains its own thread history.
+
+An upgrade keeps the cutoff of each earlier forget request. Waku screens older
+project decisions and former preferences during recall. Copies left in long-term
+storage by a request completed before migration 8 stay there until a new request
+covers them. Earlier databases recorded only when a former value ended. Waku
+treats matching former values with an unknown start as eligible for deletion.
+
+To retain source messages, configure the local Ollama embedding model and set
+`WAKU_TRANSCRIPT_ARCHIVE=1` after running the transcript migration. With both
+settings enabled, Waku embeds both sides of each ACP exchange on your Mac
+and saves the passages to your private Supabase project. When the saved facts leave a question open,
+Waku searches retained messages from the same repository. The default is 30 days. For
+example, ask which names you considered before choosing one. Expired passages
+drop out of searches immediately. A database job deletes them every 15 minutes,
+even while your Mac is off. Long-term facts and local chat history keep their
+own lifetimes.
+
+If Supabase is unreachable and your chat model is online, Waku can answer your
+current message. It withholds older context when it cannot check the latest
+forget requests. The reply shows how many exchanges and explicit memory changes
+are waiting in your local Waku home. Keep that home until sync finishes.
+Send `/sync` to retry and see the status. A background worker retries queued
+work while you chat. Another thread on the same installation can finish the
+work after a restart. If an older installation queued work before Waku tracked
+its destination, verify the original Supabase URL and enter
+`/sync bind <original Supabase URL>` to release those entries to that project.
+
+Each pending exchange and its model-visible history belong to the original Supabase project.
+After upgrading, older messages whose destination is unknown remain available in the T3 thread display. Waku keeps
+long-term decisions even if their source messages expire before reconnection.
+Waku dates a recovered transcript from its server observation or the last
+known contact with Supabase before that exchange. Without either timestamp,
+it skips the transcript and can still extract a long-term decision. Turning
+off transcript archiving pauses queued uploads. Preference corrections
+and forget requests on another installation still apply when old messages return.
+An offline forget covers information up to this installation's last contact with
+Supabase. A value saved later on another machine takes precedence. On a new
+installation, reconnect before requesting a forget that should cover existing remote memories.
+
+Ask Waku to keep remote conversations for seven days, or send `/retention 7`
+in the T3 chat. From a terminal, use `waku config retention 7`. Both change
+one policy for all projects in your private archive. The config command and T3
+use the same personal home. To use a custom or older installation, export
+`WAKU_HOME` with its absolute path before starting both. Put the Supabase
+settings in that home's `.env`. Shortening the period
+first shows the current policy and the number of user messages and replies
+that would be removed. Copy the confirmation or cancellation command from
+that preview. If the count changes before confirmation, Waku shows the new
+count for approval. Extending the period takes effect immediately. Use
+`/retention` or `waku config retention` to see the active period.
+
+In a Waku thread, ask “Why did we choose this database?” to recall a decision.
+Ask “Check settings.toml in this repository. Which port does the server use?”
+to read the current working tree, including local edits to tracked files.
+Waku can identify tracked source and prose files by path. Their bodies stay on disk.
+For configuration files it shows selected
+settings, including ports, token limits and database engines. For YAML it reads
+simple top-level settings at the start of the file. Switch to a coding agent
+in T3 to edit a file or run a project command.
+
 ## 4. Watch it remember
 
 Say *"Remember that Alex prefers morning meetings."* Quit, and restart. Then

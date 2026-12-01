@@ -47,7 +47,6 @@ def compare_stream(message: str, specs: list, emit, judge: bool = False,
     from concurrent.futures import ThreadPoolExecutor
 
     from waku.app import Waku
-    from waku.config import Settings
 
     if not message or not specs:
         emit("done", {"error": "message and models required"})
@@ -96,7 +95,7 @@ def compare_stream(message: str, specs: list, emit, judge: bool = False,
             # (gate, memory, tools), not a bypass. pi runs on this card's model.
             # apple_calendar defaults OFF (isolation), opt-in per race — when on,
             # EACH model writes its own event to the real 'Waku' calendar.
-            settings = Settings(
+            settings = scoring.benchmark_settings(
                 provider=provider,
                 model=model,
                 small_model="",
@@ -106,12 +105,8 @@ def compare_stream(message: str, specs: list, emit, judge: bool = False,
                 experimental=coding,
             )
             app = Waku(settings=settings)
-            # A scored case may pre-load a fact (e.g. "applies memory") so every
-            # model starts from the same state the checklist assumes.
-            if case and case.get("setup_fact"):
-                app.memory.facts.add(case["setup_fact"]["subject"], case["setup_fact"]["content"])
             t0 = time.perf_counter()
-            result = app.respond(message, source="compare", observer=obs)
+            result = scoring.run_case(app, case or {"input": message}, source="compare", observer=obs)
             ms = int((time.perf_counter() - t0) * 1000)
             tin = tout = 0
             ledger = home / "usage.jsonl"
@@ -126,7 +121,7 @@ def compare_stream(message: str, specs: list, emit, judge: bool = False,
             cost = round(tin / 1e6 * pin + tout / 1e6 * pout, 4)
             completion = None
             if case:
-                passed, why = scoring.check_case(case, result.tool_calls)
+                passed, why = scoring.check_case(case, result.tool_calls, result.reply)
                 completion = {"passed": passed, "why": why, "case": case["id"]}
             # Quality (referee grade) is NOT done here — it runs as one controlled
             # pass AFTER every column finishes (see below), so the referee doesn't

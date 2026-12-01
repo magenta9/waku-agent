@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from collections.abc import Callable
+from pathlib import Path
 
 from waku.config import Settings
 from waku.tools import (
@@ -165,3 +166,22 @@ def build_registry(conn: sqlite3.Connection, settings: Settings, memory=None,
             print("mcp.json found but the 'mcp' package is missing — pip install 'waku-agent[mcp]'")
 
     return registry
+
+
+def acp_tools(registered: ToolRegistry, folder: Path | None, *, personal: bool = False) -> ToolRegistry:
+    """A T3 conversation cannot dispatch a coding agent, shell or filesystem connector."""
+    from waku.tools import repository
+
+    tools = ToolRegistry()
+    if folder is not None:
+        tools.register(repository.make_tool(folder))
+    else:
+        for name in ("save_note", "manage_memory", "create_event", "list_events", "send_message",
+                     "schedule_task", "list_waiting", "cancel_waiting", "update_soul", "create_skill", "search_web",
+                     "read_apple_calendar", "read_apple_mail", "create_reminder", "create_note", "connector_status"):
+            if personal and name == "update_soul":
+                continue
+            tool = registered.get(name)
+            if tool and not tool.mcp:
+                tools.register(tool)
+    return tools

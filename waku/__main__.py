@@ -5,6 +5,7 @@
   waku serve                 always-on: store every incoming message, then answer it
   waku waiting               timers, calls that wait for your yes, and queued messages
   waku waiting cancel <id>   cancel one of them
+  waku config retention      show the remote transcript retention policy (add DAYS to change it)
   waku connections           list configured integrations and their health
   waku connect google        sign in to Google Calendar (opens your browser)
   waku connect waku-memory   one memory shared with your other agents (opens your browser)
@@ -62,6 +63,10 @@ def main() -> None:
         from waku.alwayson.waiting import main as waiting_main
 
         sys.exit(waiting_main(args[1:]))
+    elif args[:2] == ["config", "retention"]:
+        from waku.ops.retention import cli as retention_cli
+
+        sys.exit(retention_cli(args[2:]))
     elif args[0] == "connections":
         from waku.integrations import cli_main
 

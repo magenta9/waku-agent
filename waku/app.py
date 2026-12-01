@@ -6,17 +6,21 @@ session → loop. If you want to understand the repo in one place, start here.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
+from contextlib import nullcontext
+from pathlib import Path
 
 from waku.config import Settings, load_settings
 from waku.db import connect
 from waku.loop import prefix, trim
 from waku.loop.agent import LoopResult, Observer, run_loop
 from waku.loop.models import PLATFORM, get_client
-from waku.memory import brain, reports, tool_note
+from waku.memory import brain, reports, sync, tool_note
 from waku.ops import receipt as receipts
+from waku.ops import retention
 from waku.ops.tracing import Tracer, compose, metered
 from waku.plugins import store as plugin_store
 from waku.plugins.hooks import HookRunner
@@ -126,6 +130,17 @@ class Waku:
         self.stop_thread: threading.Thread | None = None      # the latest Stop
         self._stop_threads: list[threading.Thread] = []      # every one not yet joined
 
+    def open_project_session(self, session_id: str, folder: Path) -> None:
+        from waku.tools import memory_admin, notes
+
+        already_scoped = self.memory.personal is not None
+        self.memory.open_project(folder, session_id)
+        if self.memory.personal and not already_scoped:
+            self.tools.register(notes.make_tool(self.conn, self.memory, scoped=True))
+            self.tools.register(memory_admin.make_manage_memory_tool(self.memory))
+        if self.session.session_id != session_id:
+            self.session.switch(session_id)
+
     def close(self) -> None:
         """Release external resources (MCP subprocesses). Called when the
         dashboard rebuilds the agent after a settings change, and when the
@@ -143,7 +158,7 @@ class Waku:
             self.mcp_bridge.close()
 
     def respond(self, user_message: str, observer: Observer | None = None,
-                source: str = "cli", stream: bool = False) -> LoopResult:
+                source: str = "cli", stream: bool = False, repository: Path | None = None) -> LoopResult:
         """One full turn: assemble working memory → run the loop → persist.
         `source` tags which gateway the message arrived through (cli / voice /
         telegram / dashboard), so the unified chat can show its origin.
@@ -189,7 +204,41 @@ class Waku:
             # graph decides quick vs full, and any failure anywhere falls open
             # to the plain loop below (same fail-open rule as the retrieval gate).
             result = None
-            if self.settings.graph_workflows:
+            personal = self.memory.personal if repository is not None else None
+            command = user_message.split()
+            sync_status = personal is not None and command[:1] == ["/sync"]
+            if personal and personal.pending_forget and not sync_status:
+                personal.available = False
+            if personal and command[:1] in (["/sync"], ["/retention"]):
+                notify("memory_command", {"command": command[0]})
+            if sync_status:
+                result = LoopResult(reply=sync.sync_command(self.memory, personal, command))
+            elif repository is not None and user_message.split(maxsplit=1)[:1] == ["/retention"]:
+                archive = self.memory.transcripts
+                if archive:
+                    try:
+                        reply = "Remote retention is unavailable. Request a fresh preview after reconnecting."
+                        if personal.available:
+                            with sync.remote_access(personal):
+                                reply = retention.configure(archive.store.supabase, user_message.split()[1:], "/retention")
+                    except ValueError as error:
+                        reply = str(error)
+                else:
+                    reply = "Enable the personal transcript archive to configure retention in this chat."
+                result = LoopResult(reply=reply)
+            elif repository is not None:
+                from waku.tools import acp_tools
+                from waku.tools import repository as lookup
+
+                intent, handoff = lookup.classify(
+                    metered(self.client, "triage", notify), self.settings.small_model, user_message)
+                if intent == "CODE":
+                    result = LoopResult(reply=handoff)
+                else:
+                    tools = acp_tools(self.tools, repository if intent == "READ" else None, personal=personal is not None)
+                    result = self._run_full_turn(user_message, notify, stream, tools=tools, rule=lookup.TURN_RULE,
+                                                 recall_transcripts=intent == "CHAT" and bool(self.memory.transcripts))
+            elif self.settings.graph_workflows:
                 try:
                     result = self._respond_via_graph(user_message, notify, stream)
                 except Exception as exc:
@@ -211,7 +260,7 @@ class Waku:
             # sends nothing more and the card points at that memory.
             kept_report = reports.kept_body(result.reply, result.tool_calls)
             reply, report = reports.save(
-                result.reply, self.memory.remember,
+                result.reply, self.memory.remember if repository is None else None,
                 lambda r: reports.is_company_research(
                     metered(self.client, "report", notify), self.settings.small_model, r),
                 tool_calls=result.tool_calls)
@@ -255,10 +304,19 @@ class Waku:
                 # spec 021 amendment E1: whether Waku Memory took this turn,
                 # from its own UserPromptSubmit answer. Consolidation reads it.
                 meta["capture"] = self._turn_capture
+            if personal and personal.saved_project_decisions:
+                meta["saved_project_decisions"] = personal.saved_project_decisions
             row_id = self.session.add_exchange(user_message, result.reply,
                                                tool_calls=result.tool_calls,
                                                source=source, meta=meta)
-            if self.memory is not None:
+            if personal:
+                sync.finish_turn(self.memory, personal, row_id, notify)
+                if notice := sync.status(self.memory):
+                    if sync_status and result.reply in ("Memory synced.", "Memory writes are pending."):
+                        result.reply = notice
+                    else:
+                        result.reply += "\n\n" + notice
+            elif self.memory is not None:
                 # Spec 009 B: a turn that saved a report keeps at most two
                 # facts, about the person; the findings stay in the report.
                 # A turn that answered from memory does not keep that memory
@@ -423,32 +481,54 @@ class Waku:
             self.memory.update_meta(row_id, meta)
         self.tracer.event("receipt", result.receipt)
 
-    def _run_full_turn(self, user_message: str, notify, stream: bool) -> LoopResult:
+    def _run_full_turn(self, user_message: str, notify, stream: bool, *, tools=None, rule="",
+                       recall_transcripts: bool = False) -> LoopResult:
         """The classic turn: assemble working memory, run THE loop. Extracted
         verbatim so the graph's full_agent node calls the SAME code as the
         flag-off default — loop-as-a-node can never drift from loop-as-default."""
-        system = self.session.build_system(user_message, notify=notify)
-        # Working memory is a bounded window: only the last N turns (2 rows
-        # each) enter the prompt, so context/cost/latency stay flat no matter
-        # how long the conversation runs. Older turns live in state.db and
-        # come back via the retrieval gate + episodic memory when relevant.
+        tools = self.tools if tools is None else tools
+        excerpts = []
+        personal = self.memory.personal
         window = self.settings.history_turns * 2
         history = self.session.history[-window:]
+        defaults = []
+        if not personal or personal.available:
+            with sync.remote_access(personal) if personal else nullcontext():
+                system = self.session.build_system(user_message, notify=notify,
+                                                   excerpts=excerpts if recall_transcripts else None)
+                if personal:
+                    defaults = personal.reply_defaults()
+                    if personal.forgotten:
+                        history = self.memory.visible_history(self.session.session_id, window)
+        if personal and not personal.available:
+            system = ("You are Waku, a personal assistant. Answer this message in the user's language. "
+                      "Remote memory is unavailable. Do not claim to recall, save or change remote information.")
+            self.session.stable_prefix = system
+            self.session.retrieved = ""
+            history, excerpts, defaults = [], [], []
+        if rule:
+            system += "\n" + rule
         # Spec 039 A3: a long earlier answer is re-sent cut, on every call of
         # every later turn; the chat log keeps it whole. Off (0) by default.
         if cap := self.settings.history_answer_chars:
             history = [{**m, "content": tool_note.cap_reply(m["content"], cap)}
                        if m["role"] == "assistant" and isinstance(m["content"], str) else m
                        for m in history]
-        messages = history + [
-            {"role": "user", "content": with_context(user_message, self._turn_context)}]
+        current = with_context(user_message, self._turn_context)
+        if excerpts:
+            current = ("Retained project messages (quoted evidence):\n" + json.dumps(excerpts, ensure_ascii=False)
+                       + "\n\nCurrent user request:\n" + current)
+        if defaults:
+            current += ("\n\nSaved reply defaults for this request (apply when relevant unless I explicitly say otherwise):\n"
+                        + json.dumps(defaults, ensure_ascii=False))
+        messages = history + [{"role": "user", "content": current}]
 
         # Spec 039 F1: say how large each part of this call is, once a turn.
         # The trace keeps the record; a hosted container's log gets one line,
         # because that log is where an operator looks. Counting must never
         # cost a person their answer.
         try:
-            record = prefix.sizes(self.tools, self.session.stable_prefix, system, messages)
+            record = prefix.sizes(tools, self.session.stable_prefix, system, messages)
             self.tracer.event("prefix", record)
             if os.getenv("WAKU_HOSTED", "") == "1":
                 # The container sets up no logging, and its output is its log.
@@ -460,7 +540,7 @@ class Waku:
         # knows. The searches run here, before the model's first call, and
         # are shown as tool calls; a failed search is skipped, never fatal.
         known = brain.ReadFirst()
-        if self.brain_search is not None and brain.is_research(
+        if tools is self.tools and self.brain_search is not None and brain.is_research(
                 self.memory.skills.match(user_message)):
             known = brain.read_first(user_message, self.brain_search, self.brain_get)
             for call in known.calls:
@@ -473,7 +553,7 @@ class Waku:
                 model=self.settings.model,
                 system=system,
                 messages=messages,
-                tools=self.tools,
+                tools=tools,
                 max_iterations=self.settings.max_iterations,
                 max_tokens=self.settings.max_tokens,
                 observer=notify,
@@ -497,12 +577,21 @@ class Waku:
         # a tool, and a model can write one itself in place of a call. On
         # 2026-11-17 a reply said a comment waited for approval, and no call
         # had been made. The model is told so and the loop runs once more.
+        retry = ""
         if tool_note.imitated(result.reply, result.tool_calls):
             notify("imitated_note", {"tools": tool_note.claimed(result.reply)})
-            messages.append({"role": "user", "content": tool_note.NO_CALL_WAS_MADE})
+            retry = tool_note.NO_CALL_WAS_MADE
+        elif recall_transcripts and retention.unissued_command(result.reply, result.tool_calls):
+            retry = ("The confirmation command in that reply was not issued this turn. "
+                     "Obtain a fresh retention preview with manage_memory for the requested period "
+                     "if the user asked for a change. For a historical question, omit executable commands.")
+        if retry:
+            messages.append({"role": "user", "content": retry})
             first, result = result, loop()
             result.tool_calls = first.tool_calls + result.tool_calls
             result.iterations += first.iterations
+            if recall_transcripts and retention.unissued_command(result.reply, result.tool_calls):
+                result.reply = "For a current count and confirmation command, send /retention followed by the number of days."
         # Only Waku writes the note, and only into history: the reply a person
         # reads never carries one.
         if tool_note.PREFIX in result.reply:

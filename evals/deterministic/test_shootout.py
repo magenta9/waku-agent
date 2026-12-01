@@ -64,3 +64,28 @@ def test_markdown_report_math():
 def test_dataset_has_the_demo_beats():
     ids = [c["id"] for c in shootout.DATASET]
     assert "pokemon-team" in ids and "worldcup-final" in ids
+
+
+def test_both_benchmarks_isolate_the_configured_personal_database(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from waku import app
+    from waku.ops import arena, scoring
+
+    for key, value in {"WAKU_SEMANTIC_STORE": "supabase", "WAKU_EPISODIC_STORE": "notion",
+                       "WAKU_PERSONAL_MEMORY": "1", "WAKU_TRANSCRIPT_ARCHIVE": "1"}.items():
+        monkeypatch.setenv(key, value)
+    seen = []
+
+    def isolated(settings):
+        seen.append((settings.semantic_store, settings.episodic_store, settings.personal_memory, settings.transcript_archive))
+        return Mock(settings=settings, respond=Mock(return_value=SimpleNamespace(reply="settings.toml 6812",
+                    tool_calls=[], iterations=1, tools=[], gate=None)))
+
+    monkeypatch.setattr(app, "Waku", isolated)
+    monkeypatch.setattr(arena.compare_history, "append_run", lambda *a: None)
+    case = next(c for c in scoring.load_cases() if "setup_acp_config" in c)
+    shootout.run_one("test", "model", [case])
+    arena.compare_stream(case["input"], ["test:model"], lambda *a: None)
+    assert seen == [("sqlite", "sqlite", False, False)] * 2

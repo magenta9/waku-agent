@@ -41,8 +41,10 @@ Changelog = "https://github.com/ShenSeanChen/waku-agent/releases"
 [project.scripts]
 # Branded CLI: `waku dashboard`, `waku voice`, `waku` to chat, etc.
 waku = "waku.__main__:main"
+waku-acp = "waku.gateway.acp:main"
 
 [project.optional-dependencies]
+acp = ["agent-client-protocol>=1.1,<2"]
 # Eval pillar: LLM-as-judge (deterministic evals need only pytest)
 eval = [
     "pytest>=8.0",

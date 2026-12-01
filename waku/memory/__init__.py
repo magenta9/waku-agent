@@ -62,10 +62,12 @@ class Memory:
         # episode_store: inject an already-built store (the dashboard caches ONE
         # NotionEpisodeStore process-wide — its constructor hits the network,
         # so building one per Memory would re-query Notion on every poll).
+        self.personal = None
+        self.transcripts = None
         self.conn = conn
         self.settings = settings
         self.client = client
-        self.facts = self._make_fact_store(conn, settings)
+        self.facts = self._make_fact_store(conn, settings, client)
         self.episodes = episode_store if episode_store is not None else self._make_episode_store(conn, settings)
         # Spec 021: an enabled plugin's skills load like the person's own.
         from waku.plugins import store
@@ -82,8 +84,56 @@ class Memory:
         # (spec 021 amendment E2). app.py sets it.
         self.plugin_captures = False
 
+    def open_project(self, folder: Path, session_id: str) -> None:
+        if self.settings.personal_memory and self.settings.semantic_store == "supabase":
+            from waku.memory.project import thread_project
+
+            self.personal = self.personal_session(thread_project(self.conn, session_id, folder), session_id)
+
+    def personal_session(self, project, session_id):
+        from waku.memory import sync
+        from waku.memory.semantic.personal import PersonalFacts
+        from waku.memory.transcripts import ProjectTranscripts
+
+        if self.settings.transcript_archive and self.facts.ollama_model:
+            self.transcripts = ProjectTranscripts(self.facts)
+
+        # Sample before fetching the rules: a background forget can finish during that fetch.
+        pending_forget = sync.pending_forget(self)
+        personal = PersonalFacts(self.facts, project, session_id, self.client, self.settings.small_model)
+        personal.pending_forget = pending_forget
+        personal.archive_since = personal.started_at
+        if personal.available:
+            sync.record_contact(self.conn, self.facts.destination, personal.started_at)
+        else:
+            from datetime import datetime, timedelta
+
+            # Order disconnected requests on this machine without moving an old write to its retry time.
+            personal.trusted_time = False
+            with self.conn:
+                self.conn.execute("INSERT OR IGNORE INTO personal_sync_clock(destination,observed_at) VALUES(?,?)",
+                                  (self.facts.destination, "0001-01-01T00:00:00+00:00"))
+                last, personal.archive_since = self.conn.execute(
+                    "SELECT observed_at,server_at FROM personal_sync_clock WHERE destination=?", (self.facts.destination,)
+                ).fetchone()
+                personal.started_at = (datetime.fromisoformat(last) + timedelta(microseconds=1)).isoformat()
+                self.conn.execute("UPDATE personal_sync_clock SET observed_at=? WHERE destination=?",
+                                  (personal.started_at, self.facts.destination))
+        return personal
+
+    def retry_personal_sync(self, stopped, active_sessions):
+        from waku.memory import sync
+
+        if self.settings.personal_memory and self.settings.semantic_store == "supabase":
+            destination = self.facts.destination
+            pending = self.conn.execute("SELECT 1 FROM personal_sync WHERE destination=? UNION ALL "
+                                        "SELECT 1 FROM personal_sync_actions WHERE destination=? LIMIT 1",
+                                        (destination, destination)).fetchone()
+            if pending:
+                sync.drain(self, self.personal_session(None, None), stopped=stopped, active_sessions=active_sessions)
+
     @staticmethod
-    def _make_fact_store(conn, settings):
+    def _make_fact_store(conn, settings, client=None):
         # Every branch here returns something that satisfies FactStore
         # (semantic/base.py) and is held to it by the conformance suite — which
         # is the whole reason a hosted service can stand in for local SQLite
@@ -91,7 +141,7 @@ class Memory:
         if settings.semantic_store == "supabase":
             from waku.memory.semantic.supabase_store import SupabaseFactStore
 
-            return SupabaseFactStore(settings)
+            return SupabaseFactStore(settings, client)
         if settings.semantic_store == "mem0":
             from waku.memory.semantic.mem0_store import Mem0FactStore
 
@@ -115,24 +165,32 @@ class Memory:
         return SqliteEpisodeStore(conn)
 
     # ---- retrieval (gated — see retrieval_gate.py for why)
-    def gated_retrieve(self, message: str, notify=None) -> str:
+    def gated_retrieve(self, message: str, notify=None, *, excerpts: list | None = None) -> str:
         # Spec 011 A2: with a notify, the gate's model call is counted too.
         client = metered(self.client, "gate", notify) if notify else self.client
-        retrieve, query, reason = retrieval_gate.should_retrieve(
-            client, self.settings.small_model, message
-        )
+        if self.personal:
+            retrieve, query, reason, past = retrieval_gate.decide(client, self.settings.small_model, message, personal=True)
+        else:
+            retrieve, query, reason = retrieval_gate.should_retrieve(client, self.settings.small_model, message)
+            past = False
         if notify:
             notify("gate", {"decision": "retrieve" if retrieve else "skip", "reason": reason})
         if not retrieve:
             return ""
-        facts = self.facts.search(query, self.settings.retrieval_top_k)
+        facts = (self.personal or self.facts).search(query, self.settings.retrieval_top_k)
         # Spec 005: Jev keeps only the facts that change the answer. Off by
         # default, and it fails open, so without WAKU_SLOT_GATE=jev this is
         # every fact, as before.
+        if past:
+            history = self.personal.former_preferences(query, self.settings.retrieval_top_k)
+            facts.extend(history or ["No recorded former value. Explain when the available evidence is insufficient."])
         facts, verdicts = slot_gate.select(message, facts)
         if notify and verdicts:
             notify("slot", {"verdicts": verdicts})
-        found = facts + self.episodes.search(query, top_k=3)
+        if excerpts is not None and self.personal and self.transcripts:
+            passages = self.transcripts.missing_evidence(client, self.settings.small_model, self.personal.project, message, facts)
+            excerpts.extend(row for row in self.personal.visible(passages) if row["content"])
+        found = facts if self.personal else facts + self.episodes.search(query, top_k=3)
         return "\n".join(found)
 
     # ---- procedural
@@ -146,16 +204,30 @@ class Memory:
         """Store one exchange and return the assistant row's id, which
         `update_meta` takes once the turn's receipt is built."""
         import json as _json
-        self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source) VALUES ('user', ?, ?, ?)",
-            (user_message, session_id, source),
+        from datetime import UTC, datetime
+
+        scope = self.personal.scope if self.personal else None
+        observed = self.personal.started_at if self.personal else None
+        offline_order = None
+        if self.personal and not self.personal.trusted_time:
+            offline_order, observed = observed, self.personal.archive_since
+        destination = self.facts.destination if self.personal else None
+        recorded = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f" if scope else "%Y-%m-%d %H:%M:%S")
+        user = self.conn.execute(
+            "INSERT INTO chat_log (role, content, session_id, source, memory_scope, memory_destination, created_at, preference_observed_at, offline_order_at) "
+            "VALUES ('user', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_message, session_id, source, scope, destination, recorded, observed, offline_order),
         )
         # meta (gate/latency/iterations/tools) rides on the assistant row so a
         # reopened thread can render the full turn card, not just the text.
         row = self.conn.execute(
-            "INSERT INTO chat_log (role, content, session_id, source, meta) VALUES ('assistant', ?, ?, ?, ?)",
-            (reply, session_id, source, _json.dumps(meta) if meta else None),
+            "INSERT INTO chat_log (role, content, session_id, source, meta, memory_scope, memory_destination, created_at, preference_observed_at, offline_order_at) "
+            "VALUES ('assistant', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (reply, session_id, source, _json.dumps(meta) if meta else None, scope, destination, recorded, observed, offline_order),
         )
+        if source == "acp" and self.personal:
+            self.conn.execute("INSERT INTO personal_sync(assistant_id,user_id,archive,destination,archive_since) VALUES(?,?,?,?,?)",
+                              (row.lastrowid, user.lastrowid, int(bool(self.transcripts)), self.facts.destination, self.personal.archive_since))
         self.conn.commit()
         return row.lastrowid
 
@@ -169,12 +241,62 @@ class Memory:
         self.conn.commit()
 
     # ---- sessions (for the dashboard's chat history + "New chat")
+    def visible_soul(self, soul: str) -> str:
+        """Apply this database's forgets to local learned rules in every chat gateway."""
+        from waku.memory import sync
+        from waku.memory.semantic.personal import PersonalFacts
+
+        if not self.facts.scoped_schema:
+            return soul
+        base, _, learned = soul.partition("## Learned rules")
+        if sync.pending_forget(self):
+            return base
+        view = self.personal or PersonalFacts(self.facts, None, None, self.client, self.settings.small_model)
+        if not view.available:
+            return base
+        if not view.forgotten:
+            return soul
+        safe = view.visible([{"content": learned}])[0]["content"]
+        return base + ("## Learned rules" + safe if safe.strip() else "")
+
+    def visible_history(self, session_id: str, limit: int) -> list[dict]:
+        import json
+
+        from waku.memory import tool_note
+
+        rows = self.conn.execute("SELECT role,content,meta,preference_observed_at AS recorded_at FROM chat_log "
+                                 "WHERE session_id=? AND memory_destination=? ORDER BY id DESC LIMIT ?",
+                                 (session_id, self.facts.destination, limit)).fetchall()
+        history = [dict(r) for r in reversed(rows)]
+        notes = []
+        for index, row in enumerate(history):
+            raw_meta = row.pop("meta")
+            if row["role"] == "assistant":
+                try:
+                    meta = json.loads(raw_meta or "{}")
+                except ValueError:
+                    meta = {}
+                lengths = meta.get("tool_note_lengths") if isinstance(meta, dict) else None
+                row["content"], calls = tool_note.split_calls(row["content"], lengths)
+                notes.extend({"index": index, "content": call, "recorded_at": row["recorded_at"]} for call in calls)
+        screened = self.personal.visible(history + notes)
+        safe_calls = {}
+        for original, checked in zip(notes, screened[len(history):]):
+            if checked["content"] and checked["content"] == original["content"]:
+                safe_calls.setdefault(original["index"], []).append(checked["content"])
+        messages = screened[:len(history)]
+        for index, calls in safe_calls.items():
+            note = tool_note.PREFIX + "; ".join(calls) + "]"
+            messages[index]["content"] = (messages[index]["content"] + "\n" + tool_note.clip(note)).lstrip("\n")
+        return [{"role": row["role"], "content": row["content"]} for row in messages if row["content"]]
+
     def session_history(self, session_id: str) -> list[tuple[str, str]]:
         """The (user, assistant) exchanges of one past session, in order — used
         to reload working memory when the user switches back to a conversation."""
         rows = self.conn.execute(
-            "SELECT role, content FROM chat_log WHERE session_id = ? ORDER BY id",
-            (session_id,),
+            "SELECT role, content FROM chat_log WHERE session_id = ? AND memory_destination IS ? "
+            "AND (memory_scope IS NULL OR memory_destination IS NOT NULL) ORDER BY id",
+            (session_id, self.facts.destination if self.personal else None),
         ).fetchall()
         pairs, pending = [], None
         for r in rows:
@@ -268,7 +390,7 @@ class Memory:
         sent by consolidation."""
         return self.settings.memory_mode == "plugin" or self.plugin_captures
 
-    def maybe_consolidate(self, notify=None, report: str = "", recalled: str = "") -> None:
+    def maybe_consolidate(self, notify=None, report: str = "", recalled: str = "", *, personal=None, through_id=None) -> None:
         """`report` is the research report this turn saved, if it saved one
         (spec 009 B): its findings stay in it, not in loose facts. `recalled`
         is the memory this turn read: a fact that only repeats it is not kept
@@ -287,6 +409,7 @@ class Memory:
             # again. save_note and the report upload still use self.remember:
             # the person asked for them.
             remember=None if self._server_extracts() else self.remember,
+            personal=personal or self.personal, through_id=through_id,
             report=report,
             recalled=recalled,
             send_if_paused=self.remember if self._server_extracts() else None,

@@ -36,20 +36,28 @@ User message: {message}"""
 def should_retrieve(
     client: anthropic.Anthropic, small_model: str, message: str
 ) -> tuple[bool, str, str]:
-    """Returns (retrieve?, search_query, reason). Fails open: if the gate
-    itself errors, we retrieve — a stale memory beats a lost one."""
+    return decide(client, small_model, message)[:3]
+
+
+def decide(client, small_model: str, message: str, *, personal: bool = False) -> tuple[bool, str, str, bool]:
+    """Decide whether to retrieve current memory and explicitly requested preference history."""
     try:
+        prompt = GATE_PROMPT
+        if personal:
+            prompt = prompt.replace("User message:", "Also include a boolean former_preferences. Set it true only "
+                                    "if the user explicitly asks about a former preference or its history.\nUser message:")
         response = client.messages.create(
             model=small_model,
             # generous budget: reasoning models (Kimi K3, ...) spend a thinking
             # block BEFORE the JSON — 100 tokens was truncating the answer away
             max_tokens=600,
-            messages=[{"role": "user", "content": GATE_PROMPT.format(message=message)}],
+            messages=[{"role": "user", "content": prompt.format(message=message)}],
         )
         text = "".join(b.text for b in response.content if b.type == "text")
         if "{" not in text:   # a reasoning-only / truncated reply, not an error
-            return True, message, "gate returned no JSON — failing open"
+            return True, message, "gate returned no JSON — failing open", False
         decision = json.loads(text[text.index("{") : text.rindex("}") + 1])
-        return bool(decision.get("retrieve")), decision.get("query", message), decision.get("reason", "")
+        past = personal and decision.get("former_preferences") is True
+        return bool(decision.get("retrieve")) or past, decision.get("query", message), decision.get("reason", ""), past
     except Exception as exc:
-        return True, message, f"gate failed open ({type(exc).__name__})"
+        return True, message, f"gate failed open ({type(exc).__name__})", False

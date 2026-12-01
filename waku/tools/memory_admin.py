@@ -1,13 +1,13 @@
 """Tools that let the agent manage its OWN memory — so it feels like a personal
 assistant that learns, not a black box. Three tools:
 
-  manage_memory  — search / update / delete facts and episodes (the CRUD)
+  manage_memory  — manage facts, episodes and the personal transcript retention policy
   update_soul    — append a durable behaviour rule to SOUL.md (its persona)
   create_skill   — write a new SKILL.md, so the agent builds its own procedures
 
-Everything writes to the same local files the dashboard shows; nothing leaves
-the machine. update_soul is append-only (the agent can't delete its own honesty
-rules); a human does full rewrites in the dashboard.
+Facts use the configured memory store. Personal transcript retention lives in
+the dedicated Supabase project. Skills and SOUL.md stay on this machine.
+update_soul appends rules. A human can replace them in the dashboard.
 """
 
 from __future__ import annotations
@@ -23,11 +23,29 @@ _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 
 
 def make_manage_memory_tool(memory) -> Tool:
-    facts = memory.facts
     episodes = memory.episodes
 
     def manage_memory(action: str, kind: str = "fact", id: int = 0,
-                      query: str = "", content: str = "", subject: str = "") -> str:
+                      query: str = "", content: str = "", subject: str = "", days: int | None = None) -> str:
+        personal = getattr(memory, "personal", None)
+        if action == "forget" and personal:
+            from waku.memory.sync import write_action
+
+            forgotten = write_action(memory, "forget", subject)
+            if forgotten is None:
+                return "The forget request is pending on this machine. Remote deletion is unconfirmed."
+            if forgotten:
+                return "Forgot the requested preference. Older conversations cannot supply it for recall or extraction."
+            return "Could not verify the preference to forget. It has not been deleted."
+        if personal and not personal.available:
+            return "Remote memory is unavailable. Retry this operation after the connection returns."
+        if action == "retention" and getattr(memory, "transcripts", None):
+            from waku.ops.retention import configure
+
+            return configure(memory.transcripts.store.supabase, [] if days is None else [str(days)], "/retention")
+        if personal and kind == "episode":
+            return "No project-scoped episodes are available in this conversation."
+        facts = personal or memory.facts
         action = (action or "").lower()
         if action == "search":
             if kind == "episode":
@@ -58,7 +76,7 @@ def make_manage_memory_tool(memory) -> Tool:
             return f"Deleted fact #{id}." if facts.delete(int(id)) else f"No fact with id {id}."
         return "action must be one of: search, update, delete"
 
-    return Tool(
+    tool = Tool(
         name="manage_memory",
         description=(
             "Search, correct, or delete the user's long-term memory (facts and episodes). "
@@ -73,13 +91,27 @@ def make_manage_memory_tool(memory) -> Tool:
                 "id": {"type": ["integer", "string"],
                        "description": "row id (from a prior search); a number for sqlite, a page id string when the notion backend is active"},
                 "query": {"type": "string", "description": "keywords for search"},
-                "content": {"type": "string", "description": "new text for update"},
+                "content": {"type": "string", "description": "new text for update; for a corrected preference, state only the current value"},
                 "subject": {"type": "string", "description": "optional new subject for a fact update"},
             },
             "required": ["action"],
         },
         fn=manage_memory,
     )
+    if getattr(memory, "personal", None):
+        tool.input_schema["properties"]["action"]["enum"].append("forget")
+        tool.description += (" For a request to forget a personal preference, call forget using subject as the "
+                             "neutral setting or topic the user wants forgotten, omitting its former value. "
+                             "Use forget even if there is no current matching fact. Acknowledge without repeating the value.")
+    if getattr(memory, "transcripts", None):
+        tool.description += (" For EVERY explicit request to change remote transcript retention, call retention with the "
+                             "requested days this turn, even when the user repeats a cancelled request. Omit days to "
+                             "read the active policy. Reply in the user's language with the fresh count across all "
+                             "projects and both commands from this preview.")
+        properties = tool.input_schema["properties"]
+        properties["action"]["enum"].append("retention")
+        properties["days"] = {"type": "integer", "minimum": 1, "description": "requested retention in days"}
+    return tool
 
 
 def make_update_soul_tool(settings) -> Tool:

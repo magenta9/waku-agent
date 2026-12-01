@@ -5,6 +5,45 @@ import asyncio
 from evals.fixtures.acp_project import acp_project_chat, acp_project_gateway, git  # noqa: F401
 
 
+def test_existing_home_opens_after_sync_destinations_were_added(tmp_path, gateway, chat):
+    import sqlite3
+
+    home = tmp_path / "machine"
+    home.mkdir()
+    database = home / "state.db"
+    with sqlite3.connect(database) as conn:
+        conn.executescript("""
+            CREATE TABLE personal_sync (assistant_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+                                        archive INTEGER NOT NULL);
+            CREATE TABLE personal_sync_clock (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                                              observed_at TEXT NOT NULL);
+            INSERT INTO personal_sync VALUES (12, 11, 1);
+            INSERT INTO personal_sync_clock VALUES (1, '2026-01-01');
+            CREATE TABLE chat_log (id INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL,
+                                   consolidated INTEGER DEFAULT 0, created_at TEXT);
+            INSERT INTO chat_log VALUES (11, 'user', 'legacy message', 0, '2026-01-01');
+            INSERT INTO chat_log VALUES (12, 'assistant', 'legacy reply', 0, '2026-01-01');
+            CREATE TRIGGER drop_personal_sync AFTER DELETE ON chat_log BEGIN
+                DELETE FROM personal_sync WHERE assistant_id=old.id OR user_id=old.id;
+            END;
+        """)
+
+    async def exercise():
+        assert "没有记忆" in await chat(home, tmp_path, "早上好")
+        assert "synced" in await chat(home, tmp_path, "/sync")
+
+    asyncio.run(asyncio.wait_for(exercise(), 45))
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT * FROM personal_sync WHERE assistant_id=12").fetchone() == (12, 11, 1, "")
+        assert conn.execute("SELECT observed_at FROM personal_sync_clock WHERE destination=''").fetchone() == ("2026-01-01",)
+        assert conn.execute("SELECT 1 FROM personal_sync_clock WHERE destination=?", (gateway.endpoint,)).fetchone()
+        assert conn.execute("SELECT content FROM chat_log WHERE id=11").fetchone() == ("legacy message",)
+        conn.execute("INSERT INTO personal_distillations VALUES (11,12,'[]')")
+        conn.execute("DELETE FROM chat_log WHERE id=11")
+        assert not conn.execute("SELECT 1 FROM personal_distillations WHERE first_id=11").fetchone()
+        assert not conn.execute("SELECT 1 FROM personal_sync WHERE assistant_id=12").fetchone()
+
+
 def test_restart_recovers_a_disconnected_exchange(tmp_path, gateway, chat):
     home, repo = tmp_path / "machine", tmp_path / "repo"
     git("init", repo)

@@ -9,7 +9,21 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA = """
+SYNC_CLOCK = """
+CREATE TABLE IF NOT EXISTS personal_sync_clock (
+    destination TEXT PRIMARY KEY,
+    observed_at TEXT NOT NULL
+);
+"""
+
+SYNC_CLEANUP = """
+CREATE TRIGGER IF NOT EXISTS drop_personal_sync AFTER DELETE ON chat_log BEGIN
+    DELETE FROM personal_sync WHERE assistant_id=old.id OR user_id=old.id;
+    DELETE FROM personal_distillations WHERE first_id=old.id;
+END;
+"""
+
+SCHEMA = f"""
 -- Flagship-task artifact: events the calendar tool creates. The deterministic
 -- eval asserts directly on rows in this table ("did the meeting trigger?").
 CREATE TABLE IF NOT EXISTS calendar_events (
@@ -81,10 +95,7 @@ CREATE TABLE IF NOT EXISTS chat_log (
     created_at TEXT DEFAULT (datetime('now'))
 );
 
-CREATE TABLE IF NOT EXISTS personal_sync_clock (
-    destination TEXT PRIMARY KEY,
-    observed_at TEXT NOT NULL
-);
+{SYNC_CLOCK}
 CREATE TABLE IF NOT EXISTS personal_sync_actions (
     id INTEGER PRIMARY KEY,
     request_id TEXT NOT NULL UNIQUE,
@@ -97,7 +108,6 @@ CREATE TABLE IF NOT EXISTS personal_sync_actions (
     observed_at TEXT NOT NULL,
     trusted INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS personal_actions_by_destination ON personal_sync_actions(destination,id);
 CREATE TABLE IF NOT EXISTS personal_distillations (
     first_id INTEGER PRIMARY KEY,
     last_id INTEGER NOT NULL,
@@ -109,12 +119,8 @@ CREATE TABLE IF NOT EXISTS personal_sync (
     archive INTEGER NOT NULL,
     destination TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS personal_sync_by_destination ON personal_sync(destination, assistant_id);
 CREATE INDEX IF NOT EXISTS personal_sync_by_user ON personal_sync(user_id);
-CREATE TRIGGER IF NOT EXISTS drop_personal_sync AFTER DELETE ON chat_log BEGIN
-    DELETE FROM personal_sync WHERE assistant_id=old.id OR user_id=old.id;
-    DELETE FROM personal_distillations WHERE first_id=old.id;
-END;
+{SYNC_CLEANUP}
 
 -- The event inbox (spec 023). A handler under `waku serve` writes one row per
 -- incoming message and returns; the worker claims rows and starts a run.
@@ -196,9 +202,40 @@ CREATE TABLE IF NOT EXISTS approvals (
 """
 
 
+def _migrate_sync_destinations(conn: sqlite3.Connection) -> None:
+    def has_destination(table: str) -> bool:
+        return any(row[1] == "destination" for row in conn.execute(f"PRAGMA table_info({table})"))
+
+    queues = ("personal_sync", "personal_sync_actions")
+    if all(has_destination(table) for table in (*queues, "personal_sync_clock")):
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for table in queues:
+            if not has_destination(table):
+                # Old rows have no known Supabase project. Keep them local.
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN destination TEXT NOT NULL DEFAULT ''")
+                if table == "personal_sync":
+                    conn.execute("DROP TRIGGER IF EXISTS drop_personal_sync")
+                    conn.execute(SYNC_CLEANUP)
+
+        if not has_destination("personal_sync_clock"):
+            conn.execute("ALTER TABLE personal_sync_clock RENAME TO personal_sync_clock_legacy")
+            conn.execute(SYNC_CLOCK)
+            conn.execute("INSERT INTO personal_sync_clock(destination, observed_at) "
+                         "SELECT '', observed_at FROM personal_sync_clock_legacy")
+            conn.execute("DROP TABLE personal_sync_clock_legacy")
+
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     """Additive, idempotent column upgrades for databases created before a
     column existed. SQLite has no 'ADD COLUMN IF NOT EXISTS', so we check."""
+    _migrate_sync_destinations(conn)
+    conn.execute("CREATE INDEX IF NOT EXISTS personal_sync_by_destination "
+                 "ON personal_sync(destination, assistant_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS personal_actions_by_destination "
+                 "ON personal_sync_actions(destination, id)")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(chat_log)").fetchall()}
     if "session_id" not in cols:
         conn.execute("ALTER TABLE chat_log ADD COLUMN session_id TEXT DEFAULT 'default'")
